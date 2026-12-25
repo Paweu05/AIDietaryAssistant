@@ -1,5 +1,6 @@
+import { normalizeMealType } from '@/src/constants/options';
 import { getDatabase } from '@/src/db/database';
-import type { FoodLog, FoodLogSource, PlannedMeal } from '@/src/types/models';
+import type { FoodLog, FoodLogSource, MealType, PlannedMeal } from '@/src/types/models';
 
 interface FoodLogRow {
   id: number;
@@ -14,6 +15,7 @@ interface FoodLogRow {
   fat: number;
   is_off_plan: number;
   planned_meal_id: number | null;
+  meal_type: string | null;
 }
 
 function mapFoodLog(row: FoodLogRow): FoodLog {
@@ -30,6 +32,7 @@ function mapFoodLog(row: FoodLogRow): FoodLog {
     fat: row.fat,
     isOffPlan: row.is_off_plan === 1,
     plannedMealId: row.planned_meal_id,
+    mealType: normalizeMealType(row.meal_type),
   };
 }
 
@@ -53,16 +56,18 @@ export interface AddFoodLogInput {
   fat: number;
   isOffPlan: boolean;
   plannedMealId?: number | null;
+  mealType?: MealType | null;
 }
 
 export async function addFoodLog(input: AddFoodLogInput): Promise<FoodLog> {
   const db = await getDatabase();
   const loggedAt = new Date().toISOString();
+  const normalizedType = normalizeMealType(input.mealType);
   const result = await db.runAsync(
     `INSERT INTO food_logs (
       date, logged_at, source, name, description,
-      kcal, protein, carbs, fat, is_off_plan, planned_meal_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+      kcal, protein, carbs, fat, is_off_plan, planned_meal_id, meal_type
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
     [
       input.date,
       loggedAt,
@@ -75,6 +80,7 @@ export async function addFoodLog(input: AddFoodLogInput): Promise<FoodLog> {
       Math.max(0, Math.round(input.fat)),
       input.isOffPlan ? 1 : 0,
       input.plannedMealId ?? null,
+      normalizedType,
     ]
   );
 
@@ -91,6 +97,7 @@ export async function addFoodLog(input: AddFoodLogInput): Promise<FoodLog> {
     fat: Math.max(0, Math.round(input.fat)),
     isOffPlan: input.isOffPlan,
     plannedMealId: input.plannedMealId ?? null,
+    mealType: normalizedType,
   };
 }
 
@@ -112,8 +119,8 @@ export async function logPlannedMeal(meal: PlannedMeal, date: string): Promise<F
     const res = await txn.runAsync(
       `INSERT INTO food_logs (
         date, logged_at, source, name, description,
-        kcal, protein, carbs, fat, is_off_plan, planned_meal_id
-      ) VALUES (?, ?, 'plan', ?, ?, ?, ?, ?, ?, 0, ?);`,
+        kcal, protein, carbs, fat, is_off_plan, planned_meal_id, meal_type
+      ) VALUES (?, ?, 'plan', ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
       [
         date,
         loggedAt,
@@ -124,6 +131,7 @@ export async function logPlannedMeal(meal: PlannedMeal, date: string): Promise<F
         Math.round(meal.carbs),
         Math.round(meal.fat),
         meal.id,
+        normalizeMealType(meal.mealType),
       ]
     );
     insertedLogId = Number(res.lastInsertRowId);
@@ -169,23 +177,43 @@ export async function updateFoodLog(
     protein: number;
     carbs: number;
     fat: number;
+    mealType?: MealType | null;
   }
 ): Promise<FoodLog> {
   const db = await getDatabase();
-  await db.runAsync(
-    `UPDATE food_logs
-     SET name = ?, description = ?, kcal = ?, protein = ?, carbs = ?, fat = ?
-     WHERE id = ?;`,
-    [
-      updates.name.trim(),
-      updates.description.trim(),
-      Math.max(0, Math.round(updates.kcal)),
-      Math.max(0, Math.round(updates.protein)),
-      Math.max(0, Math.round(updates.carbs)),
-      Math.max(0, Math.round(updates.fat)),
-      id,
-    ]
-  );
+  const hasMealType = updates.mealType !== undefined;
+  if (hasMealType) {
+    await db.runAsync(
+      `UPDATE food_logs
+       SET name = ?, description = ?, kcal = ?, protein = ?, carbs = ?, fat = ?, meal_type = ?
+       WHERE id = ?;`,
+      [
+        updates.name.trim(),
+        updates.description.trim(),
+        Math.max(0, Math.round(updates.kcal)),
+        Math.max(0, Math.round(updates.protein)),
+        Math.max(0, Math.round(updates.carbs)),
+        Math.max(0, Math.round(updates.fat)),
+        normalizeMealType(updates.mealType),
+        id,
+      ]
+    );
+  } else {
+    await db.runAsync(
+      `UPDATE food_logs
+       SET name = ?, description = ?, kcal = ?, protein = ?, carbs = ?, fat = ?
+       WHERE id = ?;`,
+      [
+        updates.name.trim(),
+        updates.description.trim(),
+        Math.max(0, Math.round(updates.kcal)),
+        Math.max(0, Math.round(updates.protein)),
+        Math.max(0, Math.round(updates.carbs)),
+        Math.max(0, Math.round(updates.fat)),
+        id,
+      ]
+    );
+  }
 
   const row = await db.getFirstAsync<FoodLogRow>('SELECT * FROM food_logs WHERE id = ?;', [id]);
   if (!row) {

@@ -11,9 +11,12 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Plus,
   ShoppingBag,
   Sparkles,
@@ -30,12 +33,13 @@ import {
   EmptyState,
   LabeledInput,
 } from '@/src/components/ui';
-import { SHOPPING_CATEGORIES } from '@/src/constants/options';
+import { getMealTypeLabel, SHOPPING_CATEGORIES } from '@/src/constants/options';
 import { useApp } from '@/src/context/AppContext';
 import { useTheme } from '@/src/context/ThemeContext';
 import { getMealPlanRange } from '@/src/db/repositories/mealPlanRepo';
 import {
   addManualShoppingItem,
+  AUTO_SHOPPING_LIST_SOURCE_KEY,
   clearCheckedItems,
   createShoppingList,
   deleteShoppingItem,
@@ -45,26 +49,50 @@ import {
   toggleShoppingItem,
 } from '@/src/db/repositories/shoppingRepo';
 import { aggregateShoppingList } from '@/src/services/gemini';
+import { extractSourcedIngredientsFromPlans } from '@/src/services/shoppingSync';
 import type {
-  IngredientItem,
   ShoppingCategory,
   ShoppingItem,
+  ShoppingItemSource,
   ShoppingList,
 } from '@/src/types/models';
 import {
   addDays,
   formatPolishDateRange,
   formatPolishDaysWord,
+  formatPolishWeekdayDotDate,
   getTodayDateStr,
 } from '@/src/utils/date';
 
+function formatSourceQuantity(src: ShoppingItemSource): string {
+  const unitLower = (src.unit || '').trim().toLowerCase();
+  if (src.grams > 0) {
+    if (unitLower && unitLower !== 'g' && unitLower !== 'gram' && src.amount > 0) {
+      return `${Number(src.amount.toFixed(1))} ${src.unit} (${Math.round(src.grams)} g)`;
+    }
+    return `${Math.round(src.grams)} g`;
+  }
+  if (src.amount > 0) {
+    return `${Number(src.amount.toFixed(1))} ${src.unit || 'szt.'}`;
+  }
+  return 'wg potrzeby';
+}
+
+function formatMealCountLabel(count: number): string {
+  if (count === 1) return '1 posiłek';
+  if (count >= 2 && count <= 4) return `${count} posiłki`;
+  return `${count} posiłków`;
+}
+
 export default function ShoppingScreen() {
+  const router = useRouter();
   const { theme } = useTheme();
   const { dataVersion, bumpDataVersion } = useApp();
 
   const [lists, setLists] = useState<ShoppingList[]>([]);
   const [selectedListId, setSelectedListId] = useState<number | null>(null);
   const [items, setItems] = useState<ShoppingItem[]>([]);
+  const [expandedItemIds, setExpandedItemIds] = useState<Set<number>>(new Set());
   const [refreshing, setRefreshing] = useState(false);
 
   const [genModalVisible, setGenModalVisible] = useState(false);
@@ -106,8 +134,21 @@ export default function ShoppingScreen() {
 
   const handleSelectList = async (listId: number) => {
     setSelectedListId(listId);
+    setExpandedItemIds(new Set());
     const listItems = await getShoppingItems(listId);
     setItems(listItems);
+  };
+
+  const toggleItemExpanded = (itemId: number) => {
+    setExpandedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemId)) {
+        next.delete(itemId);
+      } else {
+        next.add(itemId);
+      }
+      return next;
+    });
   };
 
   const onRefresh = async () => {
@@ -137,11 +178,9 @@ export default function ShoppingScreen() {
     setGenerating(true);
     try {
       const plans = await getMealPlanRange(startDate, endDate);
-      const ingredients: IngredientItem[] = plans.flatMap((day) =>
-        day.meals.flatMap((meal) => meal.ingredients)
-      );
+      const sourcedIngredients = extractSourcedIngredientsFromPlans(plans);
 
-      if (ingredients.length === 0) {
+      if (sourcedIngredients.length === 0) {
         Alert.alert(
           'Brak planów w tym zakresie',
           `Nie znaleziono wygenerowanego jadłospisu na najbliższe ${formatPolishDaysWord(
@@ -154,7 +193,7 @@ export default function ShoppingScreen() {
 
       const rangeLabel = formatPolishDateRange(startDate, endDate);
       const { items: aggregated, usedAi } = await aggregateShoppingList({
-        ingredients,
+        sourcedIngredients,
         contextLabel: `Zakupy na ${rangeLabel}`,
       });
 
@@ -301,9 +340,14 @@ export default function ShoppingScreen() {
             <Card style={{ gap: 10 }}>
               <View style={styles.listSummaryTop}>
                 <View style={{ flex: 1 }}>
-                  <Text style={[theme.typography.subtitle, { color: theme.colors.text }]}>
-                    {activeList.title}
-                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <Text style={[theme.typography.subtitle, { color: theme.colors.text }]}>
+                      {activeList.title}
+                    </Text>
+                    {activeList.sourceKey === AUTO_SHOPPING_LIST_SOURCE_KEY ? (
+                      <Badge tone="info" label="Auto-sync" />
+                    ) : null}
+                  </View>
                   <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
                     {`${activeList.dateRangeLabel}  •  Kupiono ${checkedCount} z ${totalCount}`}
                   </Text>
@@ -359,71 +403,215 @@ export default function ShoppingScreen() {
                     </Text>
                   </View>
 
-                  {group.items.map((item, idx) => (
-                    <View
-                      key={item.id}
-                      style={[
-                        styles.itemRow,
-                        {
-                          borderBottomColor: theme.colors.border,
-                          borderBottomWidth:
-                            idx === group.items.length - 1 ? 0 : StyleSheet.hairlineWidth,
-                        },
-                      ]}
-                    >
-                      <Pressable
-                        onPress={() => void handleToggleItem(item)}
-                        style={styles.itemPressArea}
+                  {group.items.map((item, idx) => {
+                    const isExpanded = expandedItemIds.has(item.id);
+                    const hasSources = item.sources.length > 0;
+                    return (
+                      <View
+                        key={item.id}
+                        style={[
+                          styles.itemBlock,
+                          {
+                            borderBottomColor: theme.colors.border,
+                            borderBottomWidth:
+                              idx === group.items.length - 1 ? 0 : StyleSheet.hairlineWidth,
+                          },
+                        ]}
                       >
-                        <View
-                          style={[
-                            styles.checkbox,
-                            {
-                              backgroundColor: item.isChecked
-                                ? theme.colors.primary
-                                : theme.colors.surfaceMuted,
-                              borderColor: item.isChecked
-                                ? theme.colors.primary
-                                : theme.colors.borderStrong,
-                            },
-                          ]}
-                        >
-                          {item.isChecked ? (
-                            <Check size={14} color={theme.colors.textInverse} strokeWidth={3} />
-                          ) : null}
+                        <View style={styles.itemRow}>
+                          <Pressable
+                            onPress={() => void handleToggleItem(item)}
+                            hitSlop={8}
+                            accessibilityRole="checkbox"
+                            accessibilityState={{ checked: item.isChecked }}
+                            style={styles.checkboxTouch}
+                          >
+                            <View
+                              style={[
+                                styles.checkbox,
+                                {
+                                  backgroundColor: item.isChecked
+                                    ? theme.colors.primary
+                                    : theme.colors.surfaceMuted,
+                                  borderColor: item.isChecked
+                                    ? theme.colors.primary
+                                    : theme.colors.borderStrong,
+                                },
+                              ]}
+                            >
+                              {item.isChecked ? (
+                                <Check size={14} color={theme.colors.textInverse} strokeWidth={3} />
+                              ) : null}
+                            </View>
+                          </Pressable>
+
+                          <Pressable
+                            onPress={() => toggleItemExpanded(item.id)}
+                            style={styles.itemDetailsTouch}
+                          >
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <Text
+                                  style={[
+                                    theme.typography.bodyMedium,
+                                    {
+                                      color: item.isChecked
+                                        ? theme.colors.textMuted
+                                        : theme.colors.text,
+                                      textDecorationLine: item.isChecked ? 'line-through' : 'none',
+                                    },
+                                  ]}
+                                >
+                                  {item.name}
+                                </Text>
+                                {item.isManual ? <Badge tone="neutral" label="Własny" /> : null}
+                              </View>
+                              {hasSources ? (
+                                <Text
+                                  style={[theme.typography.micro, { color: theme.colors.textMuted }]}
+                                >
+                                  {formatMealCountLabel(item.sources.length)}
+                                </Text>
+                              ) : null}
+                            </View>
+
+                            <Text
+                              style={[
+                                theme.typography.caption,
+                                { color: theme.colors.textSecondary },
+                              ]}
+                            >
+                              {item.quantityText}
+                            </Text>
+                            {isExpanded ? (
+                              <ChevronUp size={16} color={theme.colors.textMuted} />
+                            ) : (
+                              <ChevronDown size={16} color={theme.colors.textMuted} />
+                            )}
+                          </Pressable>
+
+                          <Pressable
+                            onPress={() => void handleDeleteItem(item.id)}
+                            style={{ padding: 6 }}
+                          >
+                            <X size={15} color={theme.colors.textMuted} />
+                          </Pressable>
                         </View>
-                        <View style={{ flex: 1 }}>
-                          <Text
+
+                        {isExpanded ? (
+                          <View
                             style={[
-                              theme.typography.bodyMedium,
+                              styles.sourcesPanel,
                               {
-                                color: item.isChecked
-                                  ? theme.colors.textMuted
-                                  : theme.colors.text,
-                                textDecorationLine: item.isChecked ? 'line-through' : 'none',
+                                backgroundColor: theme.colors.surfaceMuted,
+                                borderColor: theme.colors.border,
+                                borderRadius: theme.radii.md,
                               },
                             ]}
                           >
-                            {item.name}
-                          </Text>
-                        </View>
-                        <Text
-                          style={[
-                            theme.typography.caption,
-                            { color: theme.colors.textSecondary },
-                          ]}
-                        >
-                          {item.quantityText}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => void handleDeleteItem(item.id)}
-                        style={{ padding: 6 }}
-                      >
-                        <X size={15} color={theme.colors.textMuted} />
-                      </Pressable>
-                    </View>
-                  ))}
+                            {item.isManual && !hasSources ? (
+                              <Text
+                                style={[
+                                  theme.typography.caption,
+                                  { color: theme.colors.textSecondary },
+                                ]}
+                              >
+                                Dodano ręcznie
+                              </Text>
+                            ) : hasSources ? (
+                              item.sources.map((src, srcIdx) => (
+                                <Pressable
+                                  key={`${item.id}-src-${src.mealId}-${srcIdx}`}
+                                  disabled={!src.mealId}
+                                  onPress={() => {
+                                    if (src.mealId > 0) {
+                                      router.push({
+                                        pathname: '/recipe/[mealId]',
+                                        params: { mealId: String(src.mealId) },
+                                      });
+                                    }
+                                  }}
+                                  style={[
+                                    styles.sourceRow,
+                                    {
+                                      borderBottomColor: theme.colors.border,
+                                      borderBottomWidth:
+                                        srcIdx === item.sources.length - 1
+                                          ? 0
+                                          : StyleSheet.hairlineWidth,
+                                    },
+                                  ]}
+                                >
+                                  <View style={{ flex: 1, gap: 2 }}>
+                                    <View style={styles.sourceMetaRow}>
+                                      <Text
+                                        style={[
+                                          theme.typography.micro,
+                                          { color: theme.colors.primary },
+                                        ]}
+                                      >
+                                        {formatPolishWeekdayDotDate(src.date)}
+                                      </Text>
+                                      <Text
+                                        style={[
+                                          theme.typography.micro,
+                                          { color: theme.colors.textMuted },
+                                        ]}
+                                      >
+                                        •
+                                      </Text>
+                                      <Text
+                                        style={[
+                                          theme.typography.micro,
+                                          { color: theme.colors.textSecondary },
+                                        ]}
+                                      >
+                                        {getMealTypeLabel(src.mealType)}
+                                      </Text>
+                                    </View>
+                                    <Text
+                                      style={[
+                                        theme.typography.caption,
+                                        { color: theme.colors.text },
+                                      ]}
+                                      numberOfLines={2}
+                                    >
+                                      {src.mealName}
+                                    </Text>
+                                  </View>
+                                  <Text
+                                    style={[
+                                      theme.typography.caption,
+                                      { color: theme.colors.textSecondary, fontWeight: '700' },
+                                    ]}
+                                  >
+                                    {formatSourceQuantity(src)}
+                                  </Text>
+                                </Pressable>
+                              ))
+                            ) : (
+                              <Text
+                                style={[
+                                  theme.typography.caption,
+                                  { color: theme.colors.textMuted },
+                                ]}
+                              >
+                                Brak danych o posiłkach — odśwież listę z planu, aby zaktualizować
+                                powiązania.
+                              </Text>
+                            )}
+                          </View>
+                        ) : null}
+                      </View>
+                    );
+                  })}
                 </Card>
               ))
             ) : (
@@ -639,16 +827,24 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     marginBottom: 4,
   },
+  itemBlock: {
+    paddingVertical: 6,
+  },
   itemRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 8,
+    gap: 4,
   },
-  itemPressArea: {
+  checkboxTouch: {
+    paddingVertical: 4,
+    paddingRight: 6,
+  },
+  itemDetailsTouch: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
+    paddingVertical: 4,
   },
   checkbox: {
     width: 24,
@@ -657,6 +853,27 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  sourcesPanel: {
+    marginLeft: 30,
+    marginTop: 6,
+    marginBottom: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderWidth: 1,
+    gap: 4,
+  },
+  sourceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingVertical: 5,
+  },
+  sourceMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   overlay: {
     flex: 1,

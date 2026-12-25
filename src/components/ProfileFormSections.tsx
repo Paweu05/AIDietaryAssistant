@@ -1,11 +1,12 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 
 import { Chip, LabeledInput, TagInput } from '@/src/components/ui';
 import {
   ACTIVITY_PRESETS,
   BODY_COMP_TIERS,
   BUDGET_OPTIONS,
+  buildMealSlotPlan,
   COMMON_ALLERGIES,
   COMMON_DISLIKED_FOODS,
   COMMON_FAVORITE_FOODS,
@@ -15,6 +16,7 @@ import {
   GOAL_PACES_BY_GOAL,
   KITCHEN_EQUIPMENT_OPTIONS,
   SEX_OPTIONS,
+  SNACK_TAG_OPTIONS,
 } from '@/src/constants/options';
 import { useTheme } from '@/src/context/ThemeContext';
 import type {
@@ -25,6 +27,7 @@ import type {
   GoalType,
   KitchenEquipment,
   Sex,
+  SnackTag,
 } from '@/src/types/models';
 import { defaultMealTimesForCount } from '@/src/utils/date';
 import { estimateBodyFatFromTier } from '@/src/utils/nutrition';
@@ -48,6 +51,9 @@ export interface ProfileFormState {
   dislikes: string[];
   mealCount: number;
   mealTimes: string[];
+  includeSnacks: boolean;
+  snacksPerDay: number;
+  snackPreferences: SnackTag[];
   cookingTime: CookingTimePreference;
   budget: BudgetLevel;
   equipment: KitchenEquipment[];
@@ -383,46 +389,140 @@ export function LogisticsSection({
     onChange({ equipment: next });
   };
 
+  const toggleSnackPref = (tag: SnackTag) => {
+    const exists = state.snackPreferences.includes(tag);
+    if (exists && state.snackPreferences.length <= 1) return;
+    const next = exists
+      ? state.snackPreferences.filter((item) => item !== tag)
+      : [...state.snackPreferences, tag];
+    onChange({ snackPreferences: next });
+  };
+
+  const slotPreview = buildMealSlotPlan({
+    mealCount: state.mealCount,
+    mealTimes: state.mealTimes,
+    includeSnacks: state.includeSnacks,
+    snacksPerDay: state.snacksPerDay,
+  });
+
   return (
     <View style={styles.sectionGap}>
-      <View style={{ gap: 8 }}>
-        <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
-          Liczba posiłków dziennie
-        </Text>
-        <View style={styles.row}>
-          {[3, 4, 5, 6].map((cnt) => (
-            <Chip
-              key={cnt}
-              label={`${cnt} posiłki`}
-              selected={state.mealCount === cnt}
-              onPress={() =>
-                onChange({
-                  mealCount: cnt,
-                  mealTimes: defaultMealTimesForCount(cnt),
-                })
-              }
-              style={{ flex: 1, alignItems: 'center' }}
-            />
-          ))}
+      <View style={styles.switchRow}>
+        <View style={{ flex: 1 }}>
+          <Text style={[theme.typography.bodyStrong, { color: theme.colors.text }]}>
+            Uwzględniaj przekąski w planie
+          </Text>
+          <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+            Np. skyr, kabanosy, orzechy, owoce lub gorzka czekolada
+          </Text>
         </View>
+        <Switch
+          value={state.includeSnacks}
+          onValueChange={(enabled) => {
+            if (enabled) {
+              const nextSnacks = state.snacksPerDay > 0 ? state.snacksPerDay : 1;
+              const nextCount = 3 + nextSnacks;
+              onChange({
+                includeSnacks: true,
+                snacksPerDay: nextSnacks,
+                mealCount: nextCount,
+                mealTimes: defaultMealTimesForCount(nextCount),
+              });
+            } else {
+              onChange({
+                includeSnacks: false,
+                snacksPerDay: 0,
+                mealCount: 3,
+                mealTimes: defaultMealTimesForCount(3),
+              });
+            }
+          }}
+          trackColor={{ false: theme.colors.borderStrong, true: theme.colors.primary }}
+        />
       </View>
+
+      {state.includeSnacks ? (
+        <>
+          <View style={{ gap: 8 }}>
+            <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+              Liczba przekąsek dziennie (poza 3 głównymi posiłkami)
+            </Text>
+            <View style={styles.row}>
+              {[1, 2, 3].map((cnt) => (
+                <Chip
+                  key={cnt}
+                  label={cnt === 1 ? '1 przekąska' : `${cnt} przekąski`}
+                  selected={state.snacksPerDay === cnt}
+                  onPress={() => {
+                    const nextTotal = 3 + cnt;
+                    onChange({
+                      snacksPerDay: cnt,
+                      mealCount: nextTotal,
+                      mealTimes: defaultMealTimesForCount(nextTotal),
+                    });
+                  }}
+                  style={{ flex: 1, alignItems: 'center' }}
+                />
+              ))}
+            </View>
+          </View>
+
+          <View style={{ gap: 8 }}>
+            <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+              Preferowany styl przekąsek
+            </Text>
+            <View style={styles.chipWrap}>
+              {SNACK_TAG_OPTIONS.map((opt) => (
+                <Chip
+                  key={opt.value}
+                  label={opt.shortLabel}
+                  selected={state.snackPreferences.includes(opt.value)}
+                  onPress={() => toggleSnackPref(opt.value)}
+                />
+              ))}
+            </View>
+          </View>
+        </>
+      ) : (
+        <View style={{ gap: 8 }}>
+          <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+            Liczba posiłków dziennie (bez przekąsek)
+          </Text>
+          <View style={styles.row}>
+            {[3, 4].map((cnt) => (
+              <Chip
+                key={cnt}
+                label={`${cnt} posiłki`}
+                selected={state.mealCount === cnt}
+                onPress={() =>
+                  onChange({
+                    mealCount: cnt,
+                    mealTimes: defaultMealTimesForCount(cnt),
+                  })
+                }
+                style={{ flex: 1, alignItems: 'center' }}
+              />
+            ))}
+          </View>
+        </View>
+      )}
 
       <View style={{ gap: 8 }}>
         <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
           Preferowane pory posiłków (HH:MM)
         </Text>
         <View style={styles.timeGrid}>
-          {state.mealTimes.map((timeVal, idx) => (
+          {slotPreview.map((slot, idx) => (
             <LabeledInput
               key={`slot-time-${idx}`}
-              label={`Posiłek ${idx + 1}`}
-              value={timeVal}
+              label={`${idx + 1}. ${slot.labelPl}`}
+              value={state.mealTimes[idx] ?? slot.scheduledTime}
               onChangeText={(txt) => {
-                const next = [...state.mealTimes];
+                const next = slotPreview.map((s, i) => state.mealTimes[i] ?? s.scheduledTime);
                 next[idx] = txt;
                 onChange({ mealTimes: next });
               }}
-              placeholder="08:00"
+              placeholder={slot.scheduledTime}
               maxLength={5}
               containerStyle={{ width: '48%' }}
             />
@@ -540,5 +640,11 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     justifyContent: 'space-between',
     rowGap: 10,
+  },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
   },
 });

@@ -13,12 +13,14 @@ import { Check, ChefHat, Clock, ShoppingBag } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { Badge, Button, Card, SectionHeader } from '@/src/components/ui';
+import { getMealTypeLabel, getSnackTagLabel } from '@/src/constants/options';
 import { useApp } from '@/src/context/AppContext';
 import { useTheme } from '@/src/context/ThemeContext';
 import { logPlannedMeal, unlogPlannedMeal } from '@/src/db/repositories/foodLogRepo';
 import { getPlannedMealById } from '@/src/db/repositories/mealPlanRepo';
 import { appendItemsToLatestOrCreateList } from '@/src/db/repositories/shoppingRepo';
 import { aggregateShoppingList } from '@/src/services/gemini';
+import { extractSourcedIngredientsFromMeal } from '@/src/services/shoppingSync';
 import type { PlannedMeal } from '@/src/types/models';
 import { formatPolishDateCompact } from '@/src/utils/date';
 
@@ -56,8 +58,9 @@ export default function RecipeDetailScreen() {
     if (!meal || meal.ingredients.length === 0) return;
     setAddingToList(true);
     try {
+      const sourcedIngredients = extractSourcedIngredientsFromMeal(meal, date);
       const { items } = await aggregateShoppingList({
-        ingredients: meal.ingredients,
+        sourcedIngredients,
         contextLabel: `Przepis: ${meal.name}`,
       });
       const res = await appendItemsToLatestOrCreateList(meal.name, items);
@@ -134,6 +137,12 @@ export default function RecipeDetailScreen() {
         <View style={{ gap: 8 }}>
           <View style={styles.metaRow}>
             <Badge tone="primary" label={`${formatPolishDateCompact(date)} • ${meal.scheduledTime}`} />
+            <Badge tone="info" label={getMealTypeLabel(meal.mealType)} />
+            {meal.mealType === 'snack' || meal.mealType === 'afternoon_snack'
+              ? meal.snackTags.map((tag) => (
+                  <Badge key={tag} tone="warning" label={getSnackTagLabel(tag)} />
+                ))
+              : null}
             <Badge
               tone="neutral"
               icon={<Clock size={12} color={theme.colors.textSecondary} />}

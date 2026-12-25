@@ -30,6 +30,7 @@ import {
   saveMealPlanDay,
 } from '@/src/db/repositories/mealPlanRepo';
 import { generateMealPlan, rebalanceRemainingDay } from '@/src/services/gemini';
+import { syncShoppingListFromActivePlan } from '@/src/services/shoppingSync';
 import type {
   AdaptiveReactionContext,
   EffectiveDailyTargets,
@@ -197,7 +198,13 @@ export function AdaptiveReactionModal({
           : undefined
       );
 
-      onApplied('Pozostałe posiłki na dzisiaj zostały dostosowane przez AI.');
+      try {
+        await syncShoppingListFromActivePlan([context.date]);
+      } catch {
+        // Non-fatal: meal rebalance already succeeded
+      }
+
+      onApplied('Pozostałe posiłki dostosowane i lista zakupów zsynchronizowana.');
     } catch (err) {
       setErrorPl(
         err instanceof Error ? err.message : 'Nie udało się przeliczyć pozostałych posiłków.'
@@ -272,6 +279,9 @@ export function AdaptiveReactionModal({
       const endDate = affectedPlanDates[affectedPlanDates.length - 1];
       const allAdjustments = await getAdjustmentsInRange(startDate, endDate);
 
+      const existingPlans = await getMealPlanRange(startDate, endDate);
+      const daySuggestionsMap = new Map(existingPlans.map((p) => [p.date, p.daySuggestions]));
+
       const daySpecs = affectedPlanDates.map((date) => {
         const dayAdj = allAdjustments.filter((a) => a.date === date);
         const eff = computeEffectiveTargets(profile, dayAdj);
@@ -284,6 +294,7 @@ export function AdaptiveReactionModal({
             fat: eff.fat,
           },
           adjustmentNote: `Uwzględniono aktywną korektę (${formatSignedNumber(eff.kcalDelta, 'kcal')})`,
+          daySuggestions: daySuggestionsMap.get(date) || undefined,
         };
       });
 
@@ -301,13 +312,20 @@ export function AdaptiveReactionModal({
             baseCarbs: spec.targets.carbs,
             baseFat: spec.targets.fat,
             notes: plan.notes,
+            daySuggestions: spec.daySuggestions ?? '',
           },
           plan.meals
         );
       }
 
+      try {
+        await syncShoppingListFromActivePlan(affectedPlanDates);
+      } catch {
+        // Non-fatal: future plans already updated
+      }
+
       onApplied(
-        `Zaktualizowano wygenerowane plany AI dla ${formatPolishDaysWord(affectedPlanDates.length)}.`
+        `Zaktualizowano plany AI dla ${formatPolishDaysWord(affectedPlanDates.length)} i zsynchronizowano listę zakupów.`
       );
     } catch (err) {
       setErrorPl(

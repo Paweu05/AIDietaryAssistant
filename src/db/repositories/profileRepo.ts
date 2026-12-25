@@ -7,6 +7,7 @@ import type {
   GoalType,
   KitchenEquipment,
   Sex,
+  SnackTag,
   UserProfile,
   UserProfileInput,
 } from '@/src/types/models';
@@ -30,6 +31,9 @@ interface UserProfileRow {
   dislikes_json: string;
   meal_count: number;
   meal_times_json: string;
+  include_snacks: number | null;
+  snacks_per_day: number | null;
+  snack_preferences_json: string | null;
   cooking_time: string;
   budget: string;
   equipment_json: string;
@@ -61,6 +65,15 @@ function mapRowToProfile(row: UserProfileRow): UserProfile {
     dislikes: safeJsonParse<string[]>(row.dislikes_json, []),
     mealCount: row.meal_count,
     mealTimes: safeJsonParse<string[]>(row.meal_times_json, []),
+    includeSnacks: row.include_snacks !== 0,
+    snacksPerDay:
+      row.snacks_per_day !== null && Number.isFinite(row.snacks_per_day)
+        ? Math.max(0, Math.min(3, Math.round(row.snacks_per_day)))
+        : 1,
+    snackPreferences: safeJsonParse<SnackTag[]>(
+      row.snack_preferences_json,
+      ['fit', 'sweet', 'savory']
+    ),
     cookingTime: row.cooking_time as CookingTimePreference,
     budget: row.budget as BudgetLevel,
     equipment: safeJsonParse<KitchenEquipment[]>(row.equipment_json, []),
@@ -94,13 +107,15 @@ export async function upsertUserProfile(input: UserProfileInput): Promise<UserPr
       id, sex, age, height_cm, weight_kg, body_fat_pct, body_comp_tier,
       pal_multiplier, activity_desc, goal_type, target_weight_kg, goal_pace_kg_per_week,
       diet_type, allergies_json, favorites_json, dislikes_json,
-      meal_count, meal_times_json, cooking_time, budget, equipment_json,
+      meal_count, meal_times_json, include_snacks, snacks_per_day, snack_preferences_json,
+      cooking_time, budget, equipment_json,
       strict_protein_mode, daily_kcal, daily_protein, daily_carbs, daily_fat, updated_at
     ) VALUES (
       1, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
+      ?, ?, ?,
       ?, ?, ?, ?, ?, ?
     )
     ON CONFLICT(id) DO UPDATE SET
@@ -121,6 +136,9 @@ export async function upsertUserProfile(input: UserProfileInput): Promise<UserPr
       dislikes_json = excluded.dislikes_json,
       meal_count = excluded.meal_count,
       meal_times_json = excluded.meal_times_json,
+      include_snacks = excluded.include_snacks,
+      snacks_per_day = excluded.snacks_per_day,
+      snack_preferences_json = excluded.snack_preferences_json,
       cooking_time = excluded.cooking_time,
       budget = excluded.budget,
       equipment_json = excluded.equipment_json,
@@ -148,6 +166,11 @@ export async function upsertUserProfile(input: UserProfileInput): Promise<UserPr
       JSON.stringify(input.dislikes),
       Math.round(input.mealCount),
       JSON.stringify(input.mealTimes),
+      input.includeSnacks ? 1 : 0,
+      input.includeSnacks ? Math.max(1, Math.min(3, Math.round(input.snacksPerDay || 1))) : 0,
+      JSON.stringify(
+        input.snackPreferences.length > 0 ? input.snackPreferences : ['fit', 'sweet', 'savory']
+      ),
       input.cookingTime,
       input.budget,
       JSON.stringify(input.equipment),

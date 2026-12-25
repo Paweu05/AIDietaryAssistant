@@ -1,5 +1,7 @@
 import * as SQLite from 'expo-sqlite';
 
+import { inferMealTypeFromSlot, normalizeMealType } from '@/src/constants/options';
+
 const DB_NAME = 'diet_assistant.db';
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -28,6 +30,9 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
       dislikes_json TEXT NOT NULL DEFAULT '[]',
       meal_count INTEGER NOT NULL,
       meal_times_json TEXT NOT NULL DEFAULT '[]',
+      include_snacks INTEGER NOT NULL DEFAULT 1,
+      snacks_per_day INTEGER NOT NULL DEFAULT 1,
+      snack_preferences_json TEXT NOT NULL DEFAULT '["fit","sweet","savory"]',
       cooking_time TEXT NOT NULL,
       budget TEXT NOT NULL,
       equipment_json TEXT NOT NULL DEFAULT '[]',
@@ -46,7 +51,8 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
       base_protein INTEGER NOT NULL,
       base_carbs INTEGER NOT NULL,
       base_fat INTEGER NOT NULL,
-      notes TEXT NOT NULL DEFAULT ''
+      notes TEXT NOT NULL DEFAULT '',
+      day_suggestions TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS planned_meals (
@@ -54,6 +60,8 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
       plan_day_id INTEGER NOT NULL,
       slot_index INTEGER NOT NULL,
       scheduled_time TEXT NOT NULL,
+      meal_type TEXT NOT NULL DEFAULT '',
+      snack_tags_json TEXT NOT NULL DEFAULT '[]',
       name TEXT NOT NULL,
       kcal INTEGER NOT NULL,
       protein INTEGER NOT NULL,
@@ -80,7 +88,8 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
       carbs INTEGER NOT NULL,
       fat INTEGER NOT NULL,
       is_off_plan INTEGER NOT NULL DEFAULT 0,
-      planned_meal_id INTEGER
+      planned_meal_id INTEGER,
+      meal_type TEXT
     );
 
     CREATE TABLE IF NOT EXISTS daily_adjustments (
@@ -99,7 +108,8 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
       date_range_label TEXT NOT NULL,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      source_key TEXT
     );
 
     CREATE TABLE IF NOT EXISTS shopping_items (
@@ -109,6 +119,8 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
       quantity_text TEXT NOT NULL,
       category TEXT NOT NULL,
       is_checked INTEGER NOT NULL DEFAULT 0,
+      is_manual INTEGER NOT NULL DEFAULT 0,
+      sources_json TEXT NOT NULL DEFAULT '[]',
       FOREIGN KEY (list_id) REFERENCES shopping_lists(id) ON DELETE CASCADE
     );
 
@@ -122,6 +134,87 @@ async function initializeSchema(db: SQLite.SQLiteDatabase): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_daily_adjustments_date ON daily_adjustments(date);
     CREATE INDEX IF NOT EXISTS idx_shopping_items_list ON shopping_items(list_id);
   `);
+
+  await runMigrations(db);
+}
+
+async function ensureColumn(
+  db: SQLite.SQLiteDatabase,
+  table: string,
+  column: string,
+  definition: string
+): Promise<void> {
+  const columns = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${table});`);
+  const exists = columns.some((col) => col.name === column);
+  if (!exists) {
+    await db.execAsync(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
+  await ensureColumn(db, 'user_profile', 'include_snacks', 'INTEGER NOT NULL DEFAULT 1');
+  await ensureColumn(db, 'user_profile', 'snacks_per_day', 'INTEGER NOT NULL DEFAULT 1');
+  await ensureColumn(
+    db,
+    'user_profile',
+    'snack_preferences_json',
+    'TEXT NOT NULL DEFAULT \'["fit","sweet","savory"]\''
+  );
+  await ensureColumn(db, 'meal_plan_days', 'day_suggestions', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, 'planned_meals', 'meal_type', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, 'planned_meals', 'snack_tags_json', "TEXT NOT NULL DEFAULT '[]'");
+  await ensureColumn(db, 'food_logs', 'meal_type', 'TEXT');
+  await ensureColumn(db, 'shopping_lists', 'source_key', 'TEXT');
+  await ensureColumn(db, 'shopping_items', 'is_manual', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn(db, 'shopping_items', 'sources_json', "TEXT NOT NULL DEFAULT '[]'");
+  await backfillUnslottedMealTypes(db);
+}
+
+async function backfillUnslottedMealTypes(db: SQLite.SQLiteDatabase): Promise<void> {
+  const MIGRATION_KEY = 'migration_v2_meal_type_backfill';
+  const done = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM app_settings WHERE key = ?;',
+    [MIGRATION_KEY]
+  );
+  if (done?.value === '1') return;
+
+  const days = await db.getAllAsync<{ id: number }>('SELECT id FROM meal_plan_days;');
+  for (const day of days) {
+    const rows = await db.getAllAsync<{
+      id: number;
+      slot_index: number;
+      scheduled_time: string;
+      meal_type: string | null;
+    }>(
+      'SELECT id, slot_index, scheduled_time, meal_type FROM planned_meals WHERE plan_day_id = ? ORDER BY slot_index ASC, scheduled_time ASC;',
+      [day.id]
+    );
+    if (rows.length === 0) continue;
+
+    const hasMissing = rows.some((r) => !normalizeMealType(r.meal_type));
+    const allDefaultLunch =
+      rows.length >= 2 && rows.every((r) => (r.meal_type ?? '').trim().toLowerCase() === 'lunch');
+
+    if (hasMissing || allDefaultLunch) {
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i];
+        const current = normalizeMealType(row.meal_type);
+        if (allDefaultLunch || !current) {
+          const inferred = inferMealTypeFromSlot(i, rows.length, row.scheduled_time);
+          await db.runAsync('UPDATE planned_meals SET meal_type = ? WHERE id = ?;', [
+            inferred,
+            row.id,
+          ]);
+        }
+      }
+    }
+  }
+
+  await db.runAsync(
+    `INSERT INTO app_settings (key, value) VALUES (?, '1')
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
+    [MIGRATION_KEY]
+  );
 }
 
 export function getDatabase(): Promise<SQLite.SQLiteDatabase> {

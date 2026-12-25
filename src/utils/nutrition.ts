@@ -12,6 +12,8 @@ import type {
   RolloverPlanResult,
   Sex,
   ShoppingCategory,
+  ShoppingItemSource,
+  SourcedIngredientInput,
   UserProfile,
 } from '@/src/types/models';
 import { addDays, formatPolishDaysWord } from '@/src/utils/date';
@@ -586,6 +588,76 @@ export function deterministicAggregateIngredients(
       name: entry.name,
       quantityText,
       category: entry.category,
+    };
+  });
+}
+
+export function deterministicAggregateSourcedIngredients(
+  entries: SourcedIngredientInput[]
+): AggregatedShoppingItemInput[] {
+  const grouped = new Map<
+    string,
+    {
+      name: string;
+      totalGrams: number;
+      totalAmount: number;
+      unit: string;
+      sameUnit: boolean;
+      category: ShoppingCategory;
+      sources: ShoppingItemSource[];
+    }
+  >();
+
+  for (const entry of entries) {
+    const item = entry.ingredient;
+    const cleanName = item.name.trim();
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase().replace(/\s+/g, ' ');
+    const unit = (item.unit || 'g').trim().toLowerCase();
+    const existing = grouped.get(key);
+
+    if (!existing) {
+      grouped.set(key, {
+        name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
+        totalGrams: Math.max(0, Number(item.grams) || 0),
+        totalAmount: Math.max(0, Number(item.amount) || 0),
+        unit,
+        sameUnit: true,
+        category: guessShoppingCategory(cleanName),
+        sources: [entry.source],
+      });
+    } else {
+      existing.totalGrams += Math.max(0, Number(item.grams) || 0);
+      if (existing.sameUnit && existing.unit === unit) {
+        existing.totalAmount += Math.max(0, Number(item.amount) || 0);
+      } else {
+        existing.sameUnit = false;
+      }
+      existing.sources.push(entry.source);
+    }
+  }
+
+  return Array.from(grouped.values()).map((entry) => {
+    let quantityText = '';
+    if (entry.totalGrams > 0) {
+      const roundedGrams = Math.round(entry.totalGrams);
+      if (entry.sameUnit && entry.unit !== 'g' && entry.unit !== 'gram' && entry.totalAmount > 0) {
+        const roundedAmount = Number(entry.totalAmount.toFixed(1));
+        quantityText = `${roundedAmount} ${entry.unit} (ok. ${roundedGrams} g)`;
+      } else {
+        quantityText = `${roundedGrams} g`;
+      }
+    } else if (entry.totalAmount > 0) {
+      quantityText = `${Number(entry.totalAmount.toFixed(1))} ${entry.unit}`;
+    } else {
+      quantityText = 'wg potrzeby';
+    }
+
+    return {
+      name: entry.name,
+      quantityText,
+      category: entry.category,
+      sources: entry.sources,
     };
   });
 }

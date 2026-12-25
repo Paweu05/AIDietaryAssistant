@@ -15,10 +15,20 @@ import {
 import { Camera, ImageIcon, PenLine, Sparkles, X } from 'lucide-react-native';
 
 import { Badge, Button, Chip, LabeledInput } from '@/src/components/ui';
-import { TEXT_LOG_EXAMPLES } from '@/src/constants/options';
+import {
+  inferMealTypeFromCurrentTime,
+  MEAL_TYPE_OPTIONS,
+  TEXT_LOG_EXAMPLES,
+} from '@/src/constants/options';
 import { useTheme } from '@/src/context/ThemeContext';
 import { parseMealFromPhoto, parseMealFromText } from '@/src/services/gemini';
-import type { FoodLog, FoodLogSource, ParsedFoodResult, UserProfile } from '@/src/types/models';
+import type {
+  FoodLog,
+  FoodLogSource,
+  MealType,
+  ParsedFoodResult,
+  UserProfile,
+} from '@/src/types/models';
 import { pickAndPrepareMealPhoto } from '@/src/utils/image';
 
 export type FoodLogModalMode = 'text' | 'photo_camera' | 'photo_gallery' | 'manual' | 'edit';
@@ -31,6 +41,7 @@ export interface FoodLogSavePayload {
   carbs: number;
   fat: number;
   source: FoodLogSource;
+  mealType: MealType;
 }
 
 const PORTION_MULTIPLIERS = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -64,6 +75,7 @@ export function FoodLogModal({
   const [portionMultiplier, setPortionMultiplier] = useState(1);
 
   // Editable final fields
+  const [mealType, setMealType] = useState<MealType>(() => inferMealTypeFromCurrentTime());
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [kcalText, setKcalText] = useState('');
@@ -99,6 +111,7 @@ export function FoodLogModal({
     if (mode === 'edit' && editingLog) {
       setInputMode(editingLog.source === 'photo' ? 'photo' : 'text');
       setStep('review');
+      setMealType(editingLog.mealType ?? inferMealTypeFromCurrentTime());
       setName(editingLog.name);
       setDescription(editingLog.description);
       setKcalText(String(editingLog.kcal));
@@ -111,6 +124,7 @@ export function FoodLogModal({
     if (mode === 'manual') {
       setInputMode('manual');
       setStep('review');
+      setMealType(inferMealTypeFromCurrentTime());
       setName('');
       setDescription('');
       setKcalText('');
@@ -119,6 +133,8 @@ export function FoodLogModal({
       setFatText('');
       return;
     }
+
+    setMealType(inferMealTypeFromCurrentTime());
 
     if (mode === 'photo_camera' || mode === 'photo_gallery') {
       setInputMode('photo');
@@ -256,6 +272,7 @@ export function FoodLogModal({
         carbs,
         fat,
         source,
+        mealType,
       });
     } catch (err) {
       setErrorPl(err instanceof Error ? err.message : 'Nie udało się zapisać posiłku.');
@@ -270,7 +287,7 @@ export function FoodLogModal({
       : inputMode === 'photo'
         ? 'Analiza posiłku ze zdjęcia'
         : inputMode === 'manual'
-          ? 'Dodaj posiłek ręcznie'
+          ? 'Dodaj posiłek'
           : 'Opisz posiłek (AI)';
 
   return (
@@ -519,6 +536,22 @@ export function FoodLogModal({
                     ) : null}
                   </View>
                 ) : null}
+
+                <View style={{ gap: 6 }}>
+                  <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+                    Typ posiłku
+                  </Text>
+                  <View style={styles.chipWrap}>
+                    {MEAL_TYPE_OPTIONS.map((opt) => (
+                      <Chip
+                        key={opt.value}
+                        label={opt.label}
+                        selected={mealType === opt.value}
+                        onPress={() => setMealType(opt.value)}
+                      />
+                    ))}
+                  </View>
+                </View>
 
                 <LabeledInput
                   label="Nazwa posiłku"

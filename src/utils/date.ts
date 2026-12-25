@@ -105,6 +105,12 @@ export function formatPolishDateCompact(dateStr: string): string {
   return `${date.getDate()} ${POLISH_MONTHS_SHORT[date.getMonth()] ?? ''}`;
 }
 
+export function formatPolishWeekdayDotDate(dateStr: string): string {
+  const date = parseLocalDate(dateStr);
+  const weekday = POLISH_WEEKDAYS_SHORT[date.getDay()] ?? '';
+  return `${weekday} ${pad2(date.getDate())}.${pad2(date.getMonth() + 1)}`;
+}
+
 export function formatPolishDateRange(startDate: string, endDate: string): string {
   if (startDate === endDate) {
     return formatPolishDateCompact(startDate);

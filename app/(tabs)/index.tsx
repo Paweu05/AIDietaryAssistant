@@ -34,6 +34,7 @@ import {
   type FoodLogSavePayload,
 } from '@/src/components/FoodLogModal';
 import { Badge, Button, Card, EmptyState, SectionHeader } from '@/src/components/ui';
+import { getMealTypeLabel, getSnackTagLabel } from '@/src/constants/options';
 import { useApp } from '@/src/context/AppContext';
 import { useTheme } from '@/src/context/ThemeContext';
 import { deleteAdjustment, getAdjustmentsByDate } from '@/src/db/repositories/adjustmentRepo';
@@ -61,6 +62,18 @@ import {
   getTodayDateStr,
 } from '@/src/utils/date';
 import { computeEffectiveTargets, shouldTriggerAdaptiveReaction } from '@/src/utils/nutrition';
+
+type UnifiedTodayItem =
+  | { kind: 'planned'; key: string; sortKey: string; slotOrder: number; meal: PlannedMeal }
+  | { kind: 'off_plan'; key: string; sortKey: string; slotOrder: number; log: FoodLog };
+
+function normalizeSortTime(raw: string): string {
+  const match = raw.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return '99:99';
+  const hh = match[1].padStart(2, '0');
+  const mm = match[2];
+  return `${hh}:${mm}`;
+}
 
 export default function TodayScreen() {
   const router = useRouter();
@@ -124,6 +137,43 @@ export default function TodayScreen() {
     );
   }, [logs]);
 
+  const unifiedItems = useMemo<UnifiedTodayItem[]>(() => {
+    const items: UnifiedTodayItem[] = [];
+    const linkedLogIds = new Set<number>();
+
+    if (planDay) {
+      for (const meal of planDay.meals) {
+        if (meal.consumedLogId) linkedLogIds.add(meal.consumedLogId);
+        items.push({
+          kind: 'planned',
+          key: `planned-${meal.id}`,
+          sortKey: normalizeSortTime(meal.scheduledTime),
+          slotOrder: meal.slotIndex,
+          meal,
+        });
+      }
+    }
+
+    for (const log of logs) {
+      if (log.plannedMealId !== null || linkedLogIds.has(log.id)) {
+        continue;
+      }
+      const timeStr = formatPolishTime(log.loggedAt);
+      items.push({
+        kind: 'off_plan',
+        key: `log-${log.id}`,
+        sortKey: normalizeSortTime(timeStr),
+        slotOrder: 1000 + log.id,
+        log,
+      });
+    }
+
+    return items.sort((a, b) => {
+      if (a.sortKey !== b.sortKey) return a.sortKey.localeCompare(b.sortKey);
+      return a.slotOrder - b.slotOrder;
+    });
+  }, [planDay, logs]);
+
   if (!profile || !effectiveTargets) {
     return null;
   }
@@ -141,11 +191,11 @@ export default function TodayScreen() {
     try {
       if (meal.isConsumed) {
         await unlogPlannedMeal(meal.id);
-        showToast(`Cofnięto posiłek: ${meal.name}`);
+        showToast(`Odznaczono: ${meal.name}`);
       } else {
         await logPlannedMeal(meal, selectedDate);
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-        showToast(`Zapisano posiłek: ${meal.name}`);
+        showToast(`Zjedzono: ${meal.name}`);
       }
       await loadDay();
       bumpDataVersion();
@@ -163,6 +213,7 @@ export default function TodayScreen() {
         protein: payload.protein,
         carbs: payload.carbs,
         fat: payload.fat,
+        mealType: payload.mealType,
       });
 
       const deltaKcal = updated.kcal - editingLog.kcal;
@@ -201,6 +252,7 @@ export default function TodayScreen() {
       carbs: payload.carbs,
       fat: payload.fat,
       isOffPlan: true,
+      mealType: payload.mealType,
     });
 
     setLogModalVisible(false);
@@ -209,7 +261,6 @@ export default function TodayScreen() {
     bumpDataVersion();
     showToast(`Dodano posiłek: ${created.name}`);
 
-    // Trigger adaptive reaction whenever off-plan meal creates a meaningful kcal/macro shift
     if (
       shouldTriggerAdaptiveReaction(
         created.kcal,
@@ -261,6 +312,11 @@ export default function TodayScreen() {
     if (source === 'photo') return 'Zdjęcie AI';
     return 'Wpis tekstowy';
   };
+
+  const completedCount = unifiedItems.reduce((cnt, item) => {
+    if (item.kind === 'off_plan') return cnt + 1;
+    return item.meal.isConsumed ? cnt + 1 : cnt;
+  }, 0);
 
   return (
     <SafeAreaView style={[styles.safe, { backgroundColor: theme.colors.background }]} edges={['top']}>
@@ -362,11 +418,17 @@ export default function TodayScreen() {
                 label="Ochrona białka (Redukcja)"
               />
             ) : null}
+
+            {planDay?.daySuggestions ? (
+              <Pressable onPress={() => router.push('/(tabs)/plan')}>
+                <Badge tone="info" label="Aktywny kontekst dnia" />
+              </Pressable>
+            ) : null}
           </View>
         </Card>
 
         <View style={{ gap: 8 }}>
-          <SectionHeader title="Szybkie dodawanie" subtitle="Zapisz posiłek w kilka sekund" />
+          <SectionHeader title="Szybkie dodawanie" subtitle="Zapisz posiłek spoza planu" />
           <View style={styles.quickLogRow}>
             <Pressable
               onPress={() => openLogModal('text')}
@@ -429,110 +491,15 @@ export default function TodayScreen() {
 
         <View>
           <SectionHeader
-            title="Posiłki z planu"
+            title="Dzisiejsze posiłki"
             subtitle={
-              planDay
-                ? `Odznacz jednym kliknięciem (${planDay.meals.filter((m) => m.isConsumed).length}/${planDay.meals.length})`
-                : 'Brak wygenerowanego planu na ten dzień'
+              unifiedItems.length > 0
+                ? `Odznaczono ${completedCount} z ${unifiedItems.length} • Dotknij ✓, aby przeliczyć bilans`
+                : 'Brak posiłków na ten dzień'
             }
             right={
               <Button
-                label="Plan"
-                size="sm"
-                variant="ghost"
-                onPress={() => router.push('/(tabs)/plan')}
-              />
-            }
-          />
-
-          {planDay && planDay.meals.length > 0 ? (
-            <View style={{ gap: 10 }}>
-              {planDay.meals.map((meal) => (
-                <Card key={meal.id} style={styles.mealCard}>
-                  <View style={styles.mealTopRow}>
-                    <Pressable
-                      onPress={() => void handleTogglePlannedMeal(meal)}
-                      style={[
-                        styles.checkCircle,
-                        {
-                          backgroundColor: meal.isConsumed
-                            ? theme.colors.primary
-                            : theme.colors.surfaceMuted,
-                          borderColor: meal.isConsumed
-                            ? theme.colors.primary
-                            : theme.colors.borderStrong,
-                        },
-                      ]}
-                    >
-                      {meal.isConsumed ? (
-                        <Check size={16} color={theme.colors.textInverse} strokeWidth={3} />
-                      ) : null}
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() =>
-                        router.push({
-                          pathname: '/recipe/[mealId]',
-                          params: { mealId: String(meal.id) },
-                        })
-                      }
-                      style={{ flex: 1 }}
-                    >
-                      <Text style={[theme.typography.micro, { color: theme.colors.primary }]}>
-                        {`${meal.scheduledTime}  •  ${meal.prepTimeMin} min`}
-                      </Text>
-                      <Text
-                        style={[
-                          theme.typography.bodyStrong,
-                          {
-                            color: meal.isConsumed ? theme.colors.textMuted : theme.colors.text,
-                            textDecorationLine: meal.isConsumed ? 'line-through' : 'none',
-                            marginTop: 1,
-                          },
-                        ]}
-                      >
-                        {meal.name}
-                      </Text>
-                      <Text style={[theme.typography.caption, { color: theme.colors.textSecondary, marginTop: 2 }]}>
-                        {`${meal.kcal} kcal  •  B:${meal.protein} g  W:${meal.carbs} g  T:${meal.fat} g`}
-                      </Text>
-                    </Pressable>
-
-                    <Pressable
-                      onPress={() =>
-                        router.push({
-                          pathname: '/recipe/[mealId]',
-                          params: { mealId: String(meal.id) },
-                        })
-                      }
-                      style={[styles.smallIconBtn, { backgroundColor: theme.colors.surfaceMuted }]}
-                    >
-                      <BookOpen size={17} color={theme.colors.textSecondary} />
-                    </Pressable>
-                  </View>
-                </Card>
-              ))}
-            </View>
-          ) : (
-            <EmptyState
-              icon={<UtensilsCrossed size={24} color={theme.colors.primary} />}
-              title="Nie masz jeszcze planu na ten dzień"
-              description="Wygeneruj spersonalizowany jadłospis w zakładce Plan albo dodaj zjedzone posiłki opisem lub zdjęciem."
-              actionLabel="Przejdź do zakładki Plan"
-              onAction={() => router.push('/(tabs)/plan')}
-            />
-          )}
-        </View>
-
-        <View>
-          <SectionHeader
-            title="Zjedzone dzisiaj"
-            subtitle={
-              logs.length > 0 ? `${logs.length} wpis(ów) w dzienniku` : 'Jeszcze nic nie zapisano'
-            }
-            right={
-              <Button
-                label="+ Ręcznie"
+                label="+ Dodaj posiłek"
                 size="sm"
                 variant="ghost"
                 onPress={() => openLogModal('manual')}
@@ -540,62 +507,181 @@ export default function TodayScreen() {
             }
           />
 
-          {logs.length > 0 ? (
+          {unifiedItems.length > 0 ? (
             <View style={{ gap: 10 }}>
-              {logs.map((log) => (
-                <Card key={log.id} style={styles.logCard}>
-                  <View style={styles.logTop}>
-                    <View style={{ flex: 1, gap: 3 }}>
-                      <View style={styles.logMetaRow}>
-                        <Badge
-                          tone={log.isOffPlan ? 'warning' : 'primary'}
-                          label={getSourceLabel(log.source)}
-                        />
-                        {log.isOffPlan ? <Badge tone="neutral" label="Poza planem" /> : null}
-                        <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                          {formatPolishTime(log.loggedAt)}
-                        </Text>
-                      </View>
-                      <Text style={[theme.typography.bodyStrong, { color: theme.colors.text, marginTop: 2 }]}>
-                        {log.name}
-                      </Text>
-                      {log.description ? (
-                        <Text
-                          style={[theme.typography.caption, { color: theme.colors.textMuted }]}
-                          numberOfLines={2}
+              {unifiedItems.map((entry) => {
+                if (entry.kind === 'planned') {
+                  const meal = entry.meal;
+                  return (
+                    <Card key={entry.key} style={styles.mealCard}>
+                      <View style={styles.mealTopRow}>
+                        <Pressable
+                          onPress={() => void handleTogglePlannedMeal(meal)}
+                          hitSlop={8}
+                          style={[
+                            styles.checkCircle,
+                            {
+                              backgroundColor: meal.isConsumed
+                                ? theme.colors.primary
+                                : theme.colors.surfaceMuted,
+                              borderColor: meal.isConsumed
+                                ? theme.colors.primary
+                                : theme.colors.borderStrong,
+                            },
+                          ]}
                         >
-                          {log.description}
-                        </Text>
-                      ) : null}
-                      <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
-                        {`${log.kcal} kcal  •  B:${log.protein} g  W:${log.carbs} g  T:${log.fat} g`}
-                      </Text>
-                    </View>
+                          {meal.isConsumed ? (
+                            <Check size={16} color={theme.colors.textInverse} strokeWidth={3} />
+                          ) : null}
+                        </Pressable>
 
-                    <View style={styles.logActions}>
-                      <Pressable
-                        onPress={() => openLogModal('edit', log)}
-                        style={[styles.smallIconBtn, { backgroundColor: theme.colors.surfaceMuted }]}
-                      >
-                        <Pencil size={15} color={theme.colors.textSecondary} />
-                      </Pressable>
+                        <Pressable
+                          onPress={() =>
+                            router.push({
+                              pathname: '/recipe/[mealId]',
+                              params: { mealId: String(meal.id) },
+                            })
+                          }
+                          style={{ flex: 1, gap: 3 }}
+                        >
+                          <View style={styles.metaRow}>
+                            <Badge tone="primary" label={getMealTypeLabel(meal.mealType)} />
+                            {meal.mealType === 'snack' || meal.mealType === 'afternoon_snack'
+                              ? meal.snackTags.map((tag) => (
+                                  <Badge key={tag} tone="warning" label={getSnackTagLabel(tag)} />
+                                ))
+                              : null}
+                            <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                              {`${meal.scheduledTime} • ${meal.prepTimeMin} min`}
+                            </Text>
+                          </View>
+
+                          <Text
+                            style={[
+                              theme.typography.bodyStrong,
+                              {
+                                color: meal.isConsumed ? theme.colors.textMuted : theme.colors.text,
+                                textDecorationLine: meal.isConsumed ? 'line-through' : 'none',
+                              },
+                            ]}
+                          >
+                            {meal.name}
+                          </Text>
+
+                          <Text
+                            style={[
+                              theme.typography.caption,
+                              { color: theme.colors.textSecondary },
+                            ]}
+                          >
+                            {`${meal.kcal} kcal  •  B:${meal.protein} g  W:${meal.carbs} g  T:${meal.fat} g`}
+                          </Text>
+                        </Pressable>
+
+                        <Pressable
+                          onPress={() =>
+                            router.push({
+                              pathname: '/recipe/[mealId]',
+                              params: { mealId: String(meal.id) },
+                            })
+                          }
+                          style={[styles.smallIconBtn, { backgroundColor: theme.colors.surfaceMuted }]}
+                        >
+                          <BookOpen size={17} color={theme.colors.textSecondary} />
+                        </Pressable>
+                      </View>
+                    </Card>
+                  );
+                }
+
+                const log = entry.log;
+                return (
+                  <Card key={entry.key} style={styles.mealCard}>
+                    <View style={styles.mealTopRow}>
                       <Pressable
                         onPress={() => handleDeleteLog(log)}
-                        style={[styles.smallIconBtn, { backgroundColor: theme.colors.dangerSoft }]}
+                        hitSlop={8}
+                        style={[
+                          styles.checkCircle,
+                          {
+                            backgroundColor: theme.colors.primary,
+                            borderColor: theme.colors.primary,
+                          },
+                        ]}
                       >
-                        <Trash2 size={15} color={theme.colors.danger} />
+                        <Check size={16} color={theme.colors.textInverse} strokeWidth={3} />
                       </Pressable>
+
+                      <View style={{ flex: 1, gap: 3 }}>
+                        <View style={styles.metaRow}>
+                          {log.mealType ? (
+                            <Badge tone="primary" label={getMealTypeLabel(log.mealType)} />
+                          ) : null}
+                          <Badge tone="warning" label={getSourceLabel(log.source)} />
+                          <Badge tone="neutral" label="Poza planem" />
+                          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                            {formatPolishTime(log.loggedAt)}
+                          </Text>
+                        </View>
+
+                        <Text
+                          style={[
+                            theme.typography.bodyStrong,
+                            {
+                              color: theme.colors.textMuted,
+                              textDecorationLine: 'line-through',
+                            },
+                          ]}
+                        >
+                          {log.name}
+                        </Text>
+
+                        {log.description ? (
+                          <Text
+                            style={[theme.typography.caption, { color: theme.colors.textMuted }]}
+                            numberOfLines={2}
+                          >
+                            {log.description}
+                          </Text>
+                        ) : null}
+
+                        <Text
+                          style={[
+                            theme.typography.caption,
+                            { color: theme.colors.textSecondary },
+                          ]}
+                        >
+                          {`${log.kcal} kcal  •  B:${log.protein} g  W:${log.carbs} g  T:${log.fat} g`}
+                        </Text>
+                      </View>
+
+                      <View style={styles.logActions}>
+                        <Pressable
+                          onPress={() => openLogModal('edit', log)}
+                          style={[styles.smallIconBtn, { backgroundColor: theme.colors.surfaceMuted }]}
+                        >
+                          <Pencil size={15} color={theme.colors.textSecondary} />
+                        </Pressable>
+                        <Pressable
+                          onPress={() => handleDeleteLog(log)}
+                          style={[styles.smallIconBtn, { backgroundColor: theme.colors.dangerSoft }]}
+                        >
+                          <Trash2 size={15} color={theme.colors.danger} />
+                        </Pressable>
+                      </View>
                     </View>
-                  </View>
-                </Card>
-              ))}
+                  </Card>
+                );
+              })}
             </View>
           ) : (
-            <Card>
-              <Text style={[theme.typography.caption, { color: theme.colors.textMuted, textAlign: 'center' }]}>
-                Zapisane posiłki pojawią się tutaj razem z czasem dodania i makroskładnikami.
-              </Text>
-            </Card>
+            <EmptyState
+              icon={<UtensilsCrossed size={24} color={theme.colors.primary} />}
+              title="Brak posiłków na ten dzień"
+              description="Wygeneruj spersonalizowany jadłospis w zakładce Plan albo dodaj zjedzone posiłki opisem lub zdjęciem."
+              actionLabel="Przejdź do zakładki Plan"
+              onAction={() => router.push('/(tabs)/plan')}
+            />
           )}
         </View>
       </ScrollView>
@@ -700,6 +786,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
   },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
   checkCircle: {
     width: 28,
     height: 28,
@@ -714,20 +806,6 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  logCard: {
-    padding: 14,
-  },
-  logTop: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  logMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
   },
   logActions: {
     gap: 8,

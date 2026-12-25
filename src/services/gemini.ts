@@ -1,9 +1,14 @@
 import {
+  buildMealSlotPlan,
   getDietLabel,
   getEquipmentLabel,
   getGoalLabel,
+  getMealTypeLabel,
+  inferMealTypeFromSlot,
   LABEL_MAPS,
+  normalizeMealType,
   SHOPPING_CATEGORIES,
+  SNACK_TAG_OPTIONS,
 } from '@/src/constants/options';
 import { getEffectiveApiKey } from '@/src/services/apiKeyStorage';
 import type {
@@ -12,12 +17,19 @@ import type {
   GeneratedPlannedMeal,
   IngredientItem,
   MacroTargets,
+  MealType,
   ParsedFoodResult,
   PlannedMeal,
   ShoppingCategory,
+  ShoppingItemSource,
+  SnackTag,
+  SourcedIngredientInput,
   UserProfile,
 } from '@/src/types/models';
-import { deterministicAggregateIngredients } from '@/src/utils/nutrition';
+import {
+  deterministicAggregateIngredients,
+  deterministicAggregateSourcedIngredients,
+} from '@/src/utils/nutrition';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_INTERACTIONS_ENDPOINT =
@@ -319,6 +331,17 @@ const MEAL_SCHEMA = {
   properties: {
     slotIndex: { type: 'integer' },
     scheduledTime: { type: 'string' },
+    mealType: {
+      type: 'string',
+      enum: ['breakfast', 'second_breakfast', 'lunch', 'afternoon_snack', 'dinner', 'snack'],
+    },
+    snackTags: {
+      type: 'array',
+      items: {
+        type: 'string',
+        enum: ['sweet', 'savory', 'fit'],
+      },
+    },
     name: { type: 'string' },
     kcal: { type: 'integer' },
     protein: { type: 'integer' },
@@ -350,6 +373,8 @@ const MEAL_SCHEMA = {
   required: [
     'slotIndex',
     'scheduledTime',
+    'mealType',
+    'snackTags',
     'name',
     'kcal',
     'protein',
@@ -403,10 +428,14 @@ function applyAtwaterSanityCheck(
   return { kcal: Math.round(safeKcal), corrected: false };
 }
 
+const VALID_SNACK_TAGS: SnackTag[] = ['sweet', 'savory', 'fit'];
+
 function sanitizeMeal(
   raw: GeneratedPlannedMeal,
   fallbackSlot: number,
-  fallbackTime: string
+  fallbackTime: string,
+  fallbackMealType?: MealType,
+  totalSlots = 4
 ): GeneratedPlannedMeal {
   const ingredients: IngredientItem[] = Array.isArray(raw.ingredients)
     ? raw.ingredients
@@ -419,6 +448,17 @@ function sanitizeMeal(
         }))
     : [];
 
+  const mealType: MealType =
+    normalizeMealType(raw.mealType) ??
+    fallbackMealType ??
+    inferMealTypeFromSlot(fallbackSlot, totalSlots, fallbackTime);
+
+  const isSnackSlot = mealType === 'snack' || mealType === 'afternoon_snack';
+  const snackTags: SnackTag[] =
+    isSnackSlot && Array.isArray(raw.snackTags)
+      ? Array.from(new Set(raw.snackTags.filter((tag) => VALID_SNACK_TAGS.includes(tag))))
+      : [];
+
   const name = raw.name?.trim() || `Posiłek ${fallbackSlot + 1}`;
   const protein = Math.max(0, Math.round(Number(raw.protein) || 0));
   const carbs = Math.max(0, Math.round(Number(raw.carbs) || 0));
@@ -428,6 +468,8 @@ function sanitizeMeal(
   return {
     slotIndex: Number.isInteger(raw.slotIndex) ? raw.slotIndex : fallbackSlot,
     scheduledTime: raw.scheduledTime?.trim() || fallbackTime,
+    mealType,
+    snackTags,
     name,
     kcal: checked.kcal,
     protein,
@@ -463,6 +505,7 @@ export interface DayPlanTargetSpec {
   date: string;
   targets: MacroTargets;
   adjustmentNote?: string;
+  daySuggestions?: string;
 }
 
 export async function generateMealPlan(params: {
@@ -472,6 +515,29 @@ export async function generateMealPlan(params: {
 }): Promise<GeneratedDayPlan[]> {
   const { profile, days, onProgress } = params;
   if (days.length === 0) return [];
+
+  const slotPlan = buildMealSlotPlan(profile);
+  const slotLinesText = slotPlan
+    .map(
+      (s) =>
+        `  - slotIndex=${s.slotIndex} | godzina=${s.scheduledTime} | mealType="${s.mealType}" (${s.labelPl})`
+    )
+    .join('\n');
+
+  const snackPrefsLabels = (
+    profile.snackPreferences.length > 0 ? profile.snackPreferences : (['fit', 'sweet', 'savory'] as SnackTag[])
+  )
+    .map((tag) => SNACK_TAG_OPTIONS.find((opt) => opt.value === tag)?.label ?? tag)
+    .join('; ');
+
+  const snackRulesText = profile.includeSnacks
+    ? `ZASADY PRZEKĄSEK:
+- Uwzględnij przekąski w wyznaczonych slotach (mealType="snack" lub "afternoon_snack" / "second_breakfast") wliczane w sumę kcal i makroskładników dnia oraz w listę składników.
+- Preferowany styl przekąsek użytkownika: ${snackPrefsLabels}.
+- Dla przekąsek ustaw w tablicy snackTags pasujące tagi ("fit", "sweet" lub "savory"). Dla posiłków głównych (breakfast/lunch/dinner) ustaw snackTags=[].
+- Przekąski powinny być proste i realistyczne do kupienia w polskim sklepie (np. skyr naturalny/owocowy, kabanosy drobiowe, orzechy, gorzka czekolada, owoce, hummus z marchewką, baton białkowy).`
+    : `ZASADY PRZEKĄSEK:
+- Użytkownik wyłączył przekąski: NIE generuj żadnych pozycji z mealType="snack" i ustaw snackTags=[] na wszystkich posiłkach.`;
 
   // Split large multi-day generations into smaller batches for fast, reliable JSON responses
   const batchSize = days.length > 4 ? 4 : days.length;
@@ -498,13 +564,29 @@ export async function generateMealPlan(params: {
     }
 
     const daySpecsText = batch
-      .map(
-        (d) =>
+      .map((d) => {
+        const lines = [
           `- Data: ${d.date} | Cel: ${d.targets.kcal} kcal (Białko: ${d.targets.protein} g, Węglowodany: ${d.targets.carbs} g, Tłuszcze: ${d.targets.fat} g)${
             d.adjustmentNote ? ` | Uwaga: ${d.adjustmentNote}` : ''
-          }`
-      )
+          }`,
+        ];
+        if (d.daySuggestions?.trim()) {
+          lines.push(
+            `  >>> TWARDE SUGESTIE / KONTEKST DNIA (BEZWZGLĘDNY PRIORYTET): "${d.daySuggestions.trim()}"`
+          );
+        }
+        return lines.join('\n');
+      })
       .join('\n');
+
+    const hasAnySuggestions = batch.some((d) => Boolean(d.daySuggestions?.trim()));
+    const suggestionsRulesText = hasAnySuggestions
+      ? `
+OBSŁUGA TWARDYCH SUGESTII / KONTEKSTU DNIA (KRYTYCZNE):
+- Jeśli użytkownik wskazał konkretny posiłek (np. "na śniadanie jedyne co jem to skyr Piątnica truskawka kiwi"), ZABLOKUJ ten slot dokładnie na ten produkt i jego realistyczne makroskładniki (nie dodawaj tam innych rzeczy!), a pozostałe posiłki i przekąski przelicz tak, aby cały dzień trafił w cel kcal i makro.
+- Jeśli użytkownik zaplanował wydarzenie zewnętrzne (np. "fast food", "restauracja", "impreza / alkohol"), umieść je w odpowiednim slocie z UCZCIWĄ, realistyczną kalorycznością (np. fast food ~850–1000 kcal, impreza/alkohol ~500–700 kcal), a pozostałe normalne posiłki dostosuj (nadal zachowując w nich sosy, warzywa, przyprawy i napoje!).
+- Zapisz wszystkie użyte produkty (w tym zablokowany skyr czy przekąski) jako składniki w tablicy ingredients, aby automatycznie trafiły na listę zakupów.`
+      : '';
 
     const avoidRepeatText =
       usedMealNames.length > 0
@@ -516,17 +598,23 @@ export async function generateMealPlan(params: {
 PROFIL I OGRANICZENIA UŻYTKOWNIKA:
 ${formatProfileConstraintsForPrompt(profile)}
 
+OBOWIĄZKOWY UKŁAD SLOTÓW KAŻDEGO DNIA (zachowaj dokładnie slotIndex, scheduledTime i mealType):
+${slotLinesText}
+
+${snackRulesText}
+
 DNI I CELE DO ZREALIZOWANIA:
 ${daySpecsText}
+${suggestionsRulesText}
 ${avoidRepeatText}
 
 ${MEAL_REALISM_RULES_PL}
 
 WYMAGANIA TECHNICZNE:
-- Każdy dzień musi zawierać dokładnie ${profile.mealCount} posiłki o porach: ${profile.mealTimes.join(', ')}.
-- Suma kcal i makroskładników posiłków danego dnia (ŁĄCZNIE z sosami, dressingami, tłuszczem do smażenia i napojami!) powinna mieścić się w granicach ±5% celu (szczególnie pilnuj białka!).
+- Każdy dzień musi zawierać dokładnie ${slotPlan.length} pozycji zgodnych z powyższym układem slotów.
+- Suma kcal i makroskładników wszystkich pozycji dnia (ŁĄCZNIE z przekąskami, sosami, dressingami, tłuszczem do smażenia, napojami i ewentualnymi rezerwacjami z kontekstu dnia!) powinna mieścić się w granicach ±5% celu (szczególnie pilnuj białka!).
 - Dla każdego posiłku podaj dokładne składniki z gramaturą/objętością (amount, unit, grams — wliczając sosy, warzywa, przyprawy, olej/oliwę i napoje) oraz 3–5 krótkich, numerowalnych kroków przygotowania w tablicy instructions.
-- W polu equipmentUsed podaj polskie nazwy wyłącznie użytego sprzętu z listy użytkownika.
+- W polu equipmentUsed podaj polskie nazwy wyłącznie użytego sprzętu z listy użytkownika (dla gotowych przekąsek ze sklepu możesz podać pustą tablicę []).
 - W polu notes każdego dnia wpisz krótką (1 zdanie) praktyczną wskazówkę dietetyczną po polsku.`;
 
     const response = await callGeminiJson<{ days: GeneratedDayPlan[] }>(
@@ -571,9 +659,20 @@ WYMAGANIA TECHNICZNE:
         );
       }
 
-      const sanitizedMeals = match.meals.map((meal, idx) =>
-        sanitizeMeal(meal, idx, profile.mealTimes[idx] ?? '12:00')
-      );
+      const sanitizedMeals = match.meals.map((meal, idx) => {
+        const slotFallback = slotPlan[idx] ?? {
+          slotIndex: idx,
+          scheduledTime: profile.mealTimes[idx] ?? '12:00',
+          mealType: inferMealTypeFromSlot(idx, match.meals.length, profile.mealTimes[idx]),
+        };
+        return sanitizeMeal(
+          meal,
+          slotFallback.slotIndex,
+          slotFallback.scheduledTime,
+          slotFallback.mealType,
+          match.meals.length
+        );
+      });
       sanitizedMeals.forEach((m) => usedMealNames.push(m.name));
 
       allPlans.push({
@@ -601,7 +700,7 @@ export async function swapMeal(params: {
 PROFIL I OGRANICZENIA UŻYTKOWNIKA:
 ${formatProfileConstraintsForPrompt(profile)}
 
-POSIEŁEK DO ZAMIANY (slot #${mealToReplace.slotIndex + 1}, godz. ${mealToReplace.scheduledTime}):
+POSIEŁEK DO ZAMIANY (slot #${mealToReplace.slotIndex + 1}, godz. ${mealToReplace.scheduledTime}, typ: ${getMealTypeLabel(mealToReplace.mealType)} / mealType="${mealToReplace.mealType}"):
 - Obecna nazwa: ${mealToReplace.name}
 - Docelowe wartości: ${mealToReplace.kcal} kcal | Białko: ${mealToReplace.protein} g | Węglowodany: ${mealToReplace.carbs} g | Tłuszcze: ${mealToReplace.fat} g
 
@@ -610,7 +709,11 @@ ${preferenceHint?.trim() ? `Dodatkowa preferencja użytkownika dla tej zamiany: 
 
 ${MEAL_REALISM_RULES_PL}
 
-Zachowaj dokładnie slotIndex=${mealToReplace.slotIndex} i scheduledTime="${mealToReplace.scheduledTime}".`;
+Zachowaj dokładnie slotIndex=${mealToReplace.slotIndex}, scheduledTime="${mealToReplace.scheduledTime}" i mealType="${mealToReplace.mealType}".${
+    mealToReplace.mealType === 'snack' || mealToReplace.mealType === 'afternoon_snack'
+      ? ' Dobierz pasujące snackTags ("fit", "sweet" lub "savory").'
+      : ' Ustaw snackTags=[].'
+  }`;
 
   const response = await callGeminiJson<GeneratedPlannedMeal>({
     systemInstruction: SYSTEM_INSTRUCTION_PL,
@@ -620,7 +723,13 @@ Zachowaj dokładnie slotIndex=${mealToReplace.slotIndex} i scheduledTime="${meal
     schema: MEAL_SCHEMA,
   });
 
-  return sanitizeMeal(response, mealToReplace.slotIndex, mealToReplace.scheduledTime);
+  return sanitizeMeal(
+    response,
+    mealToReplace.slotIndex,
+    mealToReplace.scheduledTime,
+    mealToReplace.mealType,
+    otherMealsToday.length + 1
+  );
 }
 
 interface RawParsedFoodItem {
@@ -906,7 +1015,7 @@ export async function rebalanceRemainingDay(params: {
   const slotsDescription = unconsumedMeals
     .map(
       (m) =>
-        `- mealId=${m.id} | slotIndex=${m.slotIndex} | godzina=${m.scheduledTime} | obecna propozycja: "${m.name}" (${m.kcal} kcal, B:${m.protein} W:${m.carbs} T:${m.fat})`
+        `- mealId=${m.id} | slotIndex=${m.slotIndex} | godzina=${m.scheduledTime} | mealType="${m.mealType}" (${getMealTypeLabel(m.mealType)}) | obecna propozycja: "${m.name}" (${m.kcal} kcal, B:${m.protein} W:${m.carbs} T:${m.fat})`
     )
     .join('\n');
 
@@ -934,7 +1043,7 @@ ${MEAL_REALISM_RULES_PL}
 PROFIL I OGRANICZENIA UŻYTKOWNIKA:
 ${formatProfileConstraintsForPrompt(profile)}
 
-POSIEŁKI DO DOSTOSOWANIA (zwróć dokładnie te same mealId, slotIndex i scheduledTime):
+POSIEŁKI DO DOSTOSOWANIA (zwróć dokładnie te same mealId, slotIndex, scheduledTime i mealType):
 ${slotsDescription}`;
 
   const response = await callGeminiJson<{
@@ -974,30 +1083,65 @@ ${slotsDescription}`;
     }
     return {
       mealId: orig.id,
-      meal: sanitizeMeal(match, orig.slotIndex, orig.scheduledTime),
+      meal: sanitizeMeal(match, orig.slotIndex, orig.scheduledTime, orig.mealType, unconsumedMeals.length),
     };
   });
 }
 
+function matchSourcesByName(
+  aggregatedName: string,
+  sourced: SourcedIngredientInput[]
+): ShoppingItemSource[] {
+  const norm = aggregatedName.trim().toLowerCase();
+  if (!norm) return [];
+  const exact = sourced.filter((s) => s.ingredient.name.trim().toLowerCase() === norm);
+  if (exact.length > 0) return exact.map((e) => e.source);
+  const partial = sourced.filter((s) => {
+    const sn = s.ingredient.name.trim().toLowerCase();
+    return sn.includes(norm) || norm.includes(sn);
+  });
+  return partial.map((e) => e.source);
+}
+
 export async function aggregateShoppingList(params: {
-  ingredients: IngredientItem[];
+  ingredients?: IngredientItem[];
+  sourcedIngredients?: SourcedIngredientInput[];
   contextLabel: string;
 }): Promise<{ items: AggregatedShoppingItemInput[]; usedAi: boolean }> {
-  if (params.ingredients.length === 0) {
+  const sourced = params.sourcedIngredients;
+  const plainIngredients =
+    sourced && sourced.length > 0
+      ? sourced.map((s) => s.ingredient)
+      : (params.ingredients ?? []);
+
+  if (plainIngredients.length === 0) {
     return { items: [], usedAi: false };
   }
+
+  const runDeterministicFallback = () =>
+    sourced && sourced.length > 0
+      ? deterministicAggregateSourcedIngredients(sourced)
+      : deterministicAggregateIngredients(plainIngredients);
 
   const { key } = await getEffectiveApiKey();
   if (!key) {
     return {
-      items: deterministicAggregateIngredients(params.ingredients),
+      items: runDeterministicFallback(),
       usedAi: false,
     };
   }
 
-  const rawLines = params.ingredients
-    .map((ing) => `- ${ing.name}: ${ing.amount} ${ing.unit} (${ing.grams} g)`)
-    .join('\n');
+  const useSourced = Boolean(sourced && sourced.length > 0);
+  const rawLines = useSourced
+    ? (sourced as SourcedIngredientInput[])
+        .map(
+          (entry, idx) =>
+            `[${idx}] ${entry.ingredient.name}: ${entry.ingredient.amount} ${entry.ingredient.unit} (${entry.ingredient.grams} g)`
+        )
+        .join('\n')
+    : plainIngredients
+        .map((ing) => `- ${ing.name}: ${ing.amount} ${ing.unit} (${ing.grams} g)`)
+        .join('\n');
 
   const prompt = `Połącz powtarzające się składniki (np. "pierś z kurczaka" 150 g + "kurczak pierś" 200 g -> "350 g" "Pierś z kurczaka") i pogrupuj je w polskie działy sklepowe dla listy zakupów (${params.contextLabel}).
 
@@ -1007,11 +1151,20 @@ ${rawLines}
 ZASADY:
 - Zsumuj ilości identycznych lub synonimicznych produktów (np. jajko/jaja w sztukach, oleje/oliwę w łyżkach/ml, mięso i warzywa w gramach lub kg gdy >= 1000 g).
 - Używaj wyłącznie jednej z kategorii: ${SHOPPING_CATEGORIES.join(', ')}.
-- Nazwy produktów pisz po polsku, wielką literą, bez ilości w nazwie.`;
+- Nazwy produktów pisz po polsku, wielką literą, bez ilości w nazwie.${
+    useSourced
+      ? '\n- W polu sourceIndices zwróć WSZYSTKIE indeksy [nr] z powyższej listy, które zostały połączone w dany produkt (np. [0, 4]). Każdy indeks wejściowy powinien być uwzględniony.'
+      : ''
+  }`;
 
   try {
     const response = await callGeminiJson<{
-      items: { name: string; quantityText: string; category: ShoppingCategory }[];
+      items: {
+        name: string;
+        quantityText: string;
+        category: ShoppingCategory;
+        sourceIndices?: number[];
+      }[];
     }>(
       {
         systemInstruction: SYSTEM_INSTRUCTION_PL,
@@ -1032,8 +1185,18 @@ ZASADY:
                     type: 'string',
                     enum: SHOPPING_CATEGORIES,
                   },
+                  ...(useSourced
+                    ? {
+                        sourceIndices: {
+                          type: 'array',
+                          items: { type: 'integer' },
+                        },
+                      }
+                    : {}),
                 },
-                required: ['name', 'quantityText', 'category'],
+                required: useSourced
+                  ? ['name', 'quantityText', 'category', 'sourceIndices']
+                  : ['name', 'quantityText', 'category'],
               },
             },
           },
@@ -1045,11 +1208,34 @@ ZASADY:
 
     if (Array.isArray(response.items) && response.items.length > 0) {
       return {
-        items: response.items.map((item) => ({
-          name: item.name.trim(),
-          quantityText: item.quantityText.trim(),
-          category: SHOPPING_CATEGORIES.includes(item.category) ? item.category : 'Inne',
-        })),
+        items: response.items.map((item) => {
+          let sources: ShoppingItemSource[] | undefined;
+          if (useSourced && sourced) {
+            const seenIdx = new Set<number>();
+            const mapped: ShoppingItemSource[] = [];
+            if (Array.isArray(item.sourceIndices)) {
+              for (const rawIdx of item.sourceIndices) {
+                if (
+                  Number.isInteger(rawIdx) &&
+                  rawIdx >= 0 &&
+                  rawIdx < sourced.length &&
+                  !seenIdx.has(rawIdx)
+                ) {
+                  seenIdx.add(rawIdx);
+                  mapped.push(sourced[rawIdx].source);
+                }
+              }
+            }
+            sources = mapped.length > 0 ? mapped : matchSourcesByName(item.name, sourced);
+          }
+
+          return {
+            name: item.name.trim(),
+            quantityText: item.quantityText.trim(),
+            category: SHOPPING_CATEGORIES.includes(item.category) ? item.category : 'Inne',
+            ...(sources ? { sources } : {}),
+          };
+        }),
         usedAi: true,
       };
     }
@@ -1058,7 +1244,7 @@ ZASADY:
   }
 
   return {
-    items: deterministicAggregateIngredients(params.ingredients),
+    items: runDeterministicFallback(),
     usedAi: false,
   };
 }

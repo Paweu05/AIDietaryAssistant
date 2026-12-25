@@ -43,6 +43,16 @@ export type ShoppingCategory =
 
 export type FoodLogSource = 'plan' | 'text' | 'photo';
 
+export type MealType =
+  | 'breakfast'
+  | 'second_breakfast'
+  | 'lunch'
+  | 'afternoon_snack'
+  | 'dinner'
+  | 'snack';
+
+export type SnackTag = 'sweet' | 'savory' | 'fit';
+
 export interface MacroTargets {
   kcal: number;
   protein: number;
@@ -70,6 +80,9 @@ export interface UserProfile {
   dislikes: string[];
   mealCount: number;
   mealTimes: string[];
+  includeSnacks: boolean;
+  snacksPerDay: number;
+  snackPreferences: SnackTag[];
   cookingTime: CookingTimePreference;
   budget: BudgetLevel;
   equipment: KitchenEquipment[];
@@ -98,6 +111,7 @@ export interface MealPlanDay {
   baseCarbs: number;
   baseFat: number;
   notes: string;
+  daySuggestions: string;
 }
 
 export interface PlannedMeal {
@@ -105,6 +119,8 @@ export interface PlannedMeal {
   planDayId: number;
   slotIndex: number;
   scheduledTime: string;
+  mealType: MealType;
+  snackTags: SnackTag[];
   name: string;
   kcal: number;
   protein: number;
@@ -135,6 +151,7 @@ export interface FoodLog {
   fat: number;
   isOffPlan: boolean;
   plannedMealId: number | null;
+  mealType?: MealType | null;
 }
 
 export interface DailyAdjustment {
@@ -154,8 +171,24 @@ export interface ShoppingList {
   title: string;
   dateRangeLabel: string;
   createdAt: string;
+  sourceKey: string | null;
   totalItems: number;
   checkedItems: number;
+}
+
+export interface ShoppingItemSource {
+  mealId: number;
+  date: string; // YYYY-MM-DD
+  mealType: MealType;
+  mealName: string;
+  amount: number;
+  unit: string;
+  grams: number;
+}
+
+export interface SourcedIngredientInput {
+  ingredient: IngredientItem;
+  source: ShoppingItemSource;
 }
 
 export interface ShoppingItem {
@@ -165,6 +198,8 @@ export interface ShoppingItem {
   quantityText: string;
   category: ShoppingCategory;
   isChecked: boolean;
+  isManual: boolean;
+  sources: ShoppingItemSource[];
 }
 
 export interface EffectiveDailyTargets extends MacroTargets {
@@ -254,6 +289,8 @@ export interface ParsedFoodResult {
 export interface GeneratedPlannedMeal {
   slotIndex: number;
   scheduledTime: string;
+  mealType: MealType;
+  snackTags: SnackTag[];
   name: string;
   kcal: number;
   protein: number;
@@ -275,6 +312,7 @@ export interface AggregatedShoppingItemInput {
   name: string;
   quantityText: string;
   category: ShoppingCategory;
+  sources?: ShoppingItemSource[];
 }
 
 export interface AdaptiveReactionContext {

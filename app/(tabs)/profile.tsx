@@ -53,6 +53,12 @@ function profileToFormState(profile: UserProfile): ProfileFormState {
     dislikes: [...profile.dislikes],
     mealCount: profile.mealCount,
     mealTimes: [...profile.mealTimes],
+    includeSnacks: profile.includeSnacks,
+    snacksPerDay: profile.snacksPerDay,
+    snackPreferences:
+      profile.snackPreferences.length > 0
+        ? [...profile.snackPreferences]
+        : ['fit', 'sweet', 'savory'],
     cookingTime: profile.cookingTime,
     budget: profile.budget,
     equipment: [...profile.equipment],
@@ -174,6 +180,9 @@ export default function ProfileScreen() {
         dislikes: form.dislikes,
         mealCount: form.mealCount,
         mealTimes: form.mealTimes.map((t) => t.trim() || '12:00'),
+        includeSnacks: form.includeSnacks,
+        snacksPerDay: form.includeSnacks ? form.snacksPerDay : 0,
+        snackPreferences: form.snackPreferences,
         cookingTime: form.cookingTime,
         budget: form.budget,
         equipment: form.equipment,

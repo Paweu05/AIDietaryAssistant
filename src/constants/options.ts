@@ -5,9 +5,12 @@ import type {
   DietType,
   GoalType,
   KitchenEquipment,
+  MealType,
   Sex,
   ShoppingCategory,
+  SnackTag,
   ThemeMode,
+  UserProfile,
 } from '@/src/types/models';
 
 export const SEX_OPTIONS: { value: Sex; label: string }[] = [
@@ -331,4 +334,246 @@ export function getDietLabel(dietType: DietType, customLabel?: string): string {
     return customLabel.trim();
   }
   return LABEL_MAPS.diet[dietType];
+}
+
+export const MEAL_TYPE_OPTIONS: { value: MealType; label: string }[] = [
+  { value: 'breakfast', label: 'Śniadanie' },
+  { value: 'second_breakfast', label: 'Drugie śniadanie' },
+  { value: 'lunch', label: 'Obiad' },
+  { value: 'afternoon_snack', label: 'Podwieczorek' },
+  { value: 'dinner', label: 'Kolacja' },
+  { value: 'snack', label: 'Przekąska' },
+];
+
+export const MEAL_TYPE_LABELS: Record<MealType, string> = {
+  breakfast: 'Śniadanie',
+  second_breakfast: 'Drugie śniadanie',
+  lunch: 'Obiad',
+  afternoon_snack: 'Podwieczorek',
+  dinner: 'Kolacja',
+  snack: 'Przekąska',
+};
+
+const MEAL_TYPE_SYNONYMS: Record<string, MealType> = {
+  breakfast: 'breakfast',
+  sniadanie: 'breakfast',
+  'śniadanie': 'breakfast',
+  second_breakfast: 'second_breakfast',
+  'second breakfast': 'second_breakfast',
+  secondbreakfast: 'second_breakfast',
+  'drugie śniadanie': 'second_breakfast',
+  'drugie sniadanie': 'second_breakfast',
+  'ii śniadanie': 'second_breakfast',
+  'ii sniadanie': 'second_breakfast',
+  morning_snack: 'second_breakfast',
+  'morning snack': 'second_breakfast',
+  lunch: 'lunch',
+  obiad: 'lunch',
+  afternoon_snack: 'afternoon_snack',
+  'afternoon snack': 'afternoon_snack',
+  podwieczorek: 'afternoon_snack',
+  dinner: 'dinner',
+  supper: 'dinner',
+  kolacja: 'dinner',
+  snack: 'snack',
+  evening_snack: 'snack',
+  'evening snack': 'snack',
+  przekaska: 'snack',
+  'przekąska': 'snack',
+};
+
+export function normalizeMealType(raw: string | null | undefined): MealType | null {
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!key) return null;
+  return MEAL_TYPE_SYNONYMS[key] ?? null;
+}
+
+function parseMinutesFromTime(timeStr?: string): number | null {
+  if (!timeStr) return null;
+  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return hh * 60 + mm;
+}
+
+export function inferMealTypeFromTime(timeStr?: string): MealType {
+  const mins = parseMinutesFromTime(timeStr);
+  const effectiveMins =
+    mins !== null ? mins : new Date().getHours() * 60 + new Date().getMinutes();
+
+  if (effectiveMins < 10 * 60 + 30) return 'breakfast';
+  if (effectiveMins < 12 * 60 + 30) return 'second_breakfast';
+  if (effectiveMins < 15 * 60 + 30) return 'lunch';
+  if (effectiveMins < 18 * 60) return 'afternoon_snack';
+  if (effectiveMins < 21 * 60 + 30) return 'dinner';
+  return 'snack';
+}
+
+export function inferMealTypeFromCurrentTime(): MealType {
+  return inferMealTypeFromTime();
+}
+
+export function inferMealTypeFromSlot(
+  slotIndex: number,
+  totalSlots: number,
+  scheduledTime?: string
+): MealType {
+  if (totalSlots <= 1) {
+    return inferMealTypeFromTime(scheduledTime);
+  }
+  if (totalSlots === 2) {
+    return slotIndex === 0 ? 'breakfast' : 'dinner';
+  }
+  if (totalSlots === 3) {
+    const seq: MealType[] = ['breakfast', 'lunch', 'dinner'];
+    return seq[Math.min(slotIndex, seq.length - 1)] ?? inferMealTypeFromTime(scheduledTime);
+  }
+  if (totalSlots === 4) {
+    const mins = parseMinutesFromTime(scheduledTime);
+    const secondSlot: MealType = mins !== null && mins < 11 * 60 + 30 ? 'second_breakfast' : 'lunch';
+    const seq: MealType[] =
+      secondSlot === 'second_breakfast'
+        ? ['breakfast', 'second_breakfast', 'lunch', 'dinner']
+        : ['breakfast', 'lunch', 'afternoon_snack', 'dinner'];
+    return seq[Math.min(slotIndex, seq.length - 1)] ?? inferMealTypeFromTime(scheduledTime);
+  }
+  if (totalSlots === 5) {
+    const seq: MealType[] = ['breakfast', 'second_breakfast', 'lunch', 'afternoon_snack', 'dinner'];
+    return seq[Math.min(slotIndex, seq.length - 1)] ?? inferMealTypeFromTime(scheduledTime);
+  }
+  const seq: MealType[] = [
+    'breakfast',
+    'second_breakfast',
+    'lunch',
+    'afternoon_snack',
+    'dinner',
+    'snack',
+  ];
+  return seq[slotIndex] ?? 'snack';
+}
+
+export const SNACK_TAG_OPTIONS: {
+  value: SnackTag;
+  label: string;
+  shortLabel: string;
+}[] = [
+  {
+    value: 'fit',
+    label: 'Fit (skyr, owoce, baton białkowy)',
+    shortLabel: 'Fit',
+  },
+  {
+    value: 'sweet',
+    label: 'Na słodko (gorzka czekolada, owoce)',
+    shortLabel: 'Na słodko',
+  },
+  {
+    value: 'savory',
+    label: 'Na słono (kabanosy, orzechy, hummus)',
+    shortLabel: 'Na słono',
+  },
+];
+
+export const DAY_SUGGESTION_CHIPS: { label: string; text: string }[] = [
+  {
+    label: 'Fast food',
+    text: 'Posiłek typu fast food (zarezerwuj ok. 900 kcal na jeden posiłek)',
+  },
+  {
+    label: 'Impreza / alkohol',
+    text: 'Wieczorna impreza i alkohol (zarezerwuj ok. 600 kcal na wieczór)',
+  },
+  {
+    label: 'Brak czasu na gotowanie',
+    text: 'Dziś brak czasu — posiłki do 10 min lub gotowe produkty ze sklepu',
+  },
+  {
+    label: 'Więcej przekąsek',
+    text: 'Więcej szybkich przekąsek w ciągu dnia (np. kabanosy, orzechy, skyr)',
+  },
+];
+
+export function getMealTypeLabel(mealType: MealType | string | null | undefined): string {
+  const normalized = normalizeMealType(mealType);
+  return normalized ? MEAL_TYPE_LABELS[normalized] : 'Posiłek';
+}
+
+export function getSnackTagLabel(tag: SnackTag): string {
+  return SNACK_TAG_OPTIONS.find((opt) => opt.value === tag)?.shortLabel ?? tag;
+}
+
+export interface MealSlotDefinition {
+  slotIndex: number;
+  mealType: MealType;
+  scheduledTime: string;
+  labelPl: string;
+}
+
+export function buildMealSlotPlan(
+  profile: Pick<UserProfile, 'mealCount' | 'mealTimes' | 'includeSnacks' | 'snacksPerDay'>
+): MealSlotDefinition[] {
+  if (profile.includeSnacks) {
+    const snacksCount = Math.max(1, Math.min(3, Math.round(profile.snacksPerDay || 1)));
+    const presets: Record<number, { types: MealType[]; times: string[] }> = {
+      1: {
+        types: ['breakfast', 'lunch', 'afternoon_snack', 'dinner'],
+        times: ['08:00', '12:30', '16:00', '20:00'],
+      },
+      2: {
+        types: ['breakfast', 'second_breakfast', 'lunch', 'afternoon_snack', 'dinner'],
+        times: ['07:30', '10:30', '13:30', '16:30', '20:00'],
+      },
+      3: {
+        types: ['breakfast', 'second_breakfast', 'lunch', 'afternoon_snack', 'dinner', 'snack'],
+        times: ['07:30', '10:30', '13:30', '16:30', '19:30', '21:30'],
+      },
+    };
+    const preset = presets[snacksCount] ?? presets[1];
+    return preset.types.map((mealType, idx) => {
+      const userTime = profile.mealTimes[idx]?.trim();
+      const scheduledTime = userTime && /^\d{1,2}:\d{2}$/.test(userTime) ? userTime : preset.times[idx];
+      return {
+        slotIndex: idx,
+        mealType,
+        scheduledTime,
+        labelPl: MEAL_TYPE_LABELS[mealType],
+      };
+    });
+  }
+
+  const mainCount = Math.max(2, Math.min(6, Math.round(profile.mealCount || 3)));
+  const mainPresets: Record<number, { types: MealType[]; times: string[] }> = {
+    2: { types: ['breakfast', 'dinner'], times: ['10:00', '18:00'] },
+    3: { types: ['breakfast', 'lunch', 'dinner'], times: ['08:00', '13:30', '19:00'] },
+    4: {
+      types: ['breakfast', 'second_breakfast', 'lunch', 'dinner'],
+      times: ['08:00', '11:30', '15:30', '20:00'],
+    },
+    5: {
+      types: ['breakfast', 'second_breakfast', 'lunch', 'afternoon_snack', 'dinner'],
+      times: ['07:30', '10:30', '13:30', '16:30', '19:30'],
+    },
+    6: {
+      types: ['breakfast', 'second_breakfast', 'lunch', 'afternoon_snack', 'dinner', 'snack'],
+      times: ['07:30', '10:00', '12:30', '15:30', '18:00', '20:30'],
+    },
+  };
+  const preset = mainPresets[mainCount] ?? mainPresets[3];
+
+  return preset.times.map((fallbackTime, idx) => {
+    const mealType = preset.types[idx] ?? inferMealTypeFromSlot(idx, preset.times.length, fallbackTime);
+    const userTime = profile.mealTimes[idx]?.trim();
+    const scheduledTime = userTime && /^\d{1,2}:\d{2}$/.test(userTime) ? userTime : fallbackTime;
+    return {
+      slotIndex: idx,
+      mealType,
+      scheduledTime,
+      labelPl: MEAL_TYPE_LABELS[mealType],
+    };
+  });
 }

@@ -1,9 +1,11 @@
+import { inferMealTypeFromSlot, normalizeMealType } from '@/src/constants/options';
 import { getDatabase, safeJsonParse } from '@/src/db/database';
 import type {
   GeneratedPlannedMeal,
   IngredientItem,
   MealPlanDayWithMeals,
   PlannedMeal,
+  SnackTag,
 } from '@/src/types/models';
 
 interface MealPlanDayRow {
@@ -14,6 +16,7 @@ interface MealPlanDayRow {
   base_carbs: number;
   base_fat: number;
   notes: string;
+  day_suggestions: string | null;
 }
 
 interface PlannedMealRow {
@@ -21,6 +24,8 @@ interface PlannedMealRow {
   plan_day_id: number;
   slot_index: number;
   scheduled_time: string;
+  meal_type: string | null;
+  snack_tags_json: string | null;
   name: string;
   kcal: number;
   protein: number;
@@ -34,12 +39,20 @@ interface PlannedMealRow {
   consumed_log_id: number | null;
 }
 
-function mapPlannedMeal(row: PlannedMealRow): PlannedMeal {
+function mapPlannedMeal(
+  row: PlannedMealRow,
+  indexInDay: number,
+  totalInDay: number
+): PlannedMeal {
   return {
     id: row.id,
     planDayId: row.plan_day_id,
     slotIndex: row.slot_index,
     scheduledTime: row.scheduled_time,
+    mealType:
+      normalizeMealType(row.meal_type) ??
+      inferMealTypeFromSlot(indexInDay, totalInDay, row.scheduled_time),
+    snackTags: safeJsonParse<SnackTag[]>(row.snack_tags_json, []),
     name: row.name,
     kcal: row.kcal,
     protein: row.protein,
@@ -75,7 +88,8 @@ export async function getMealPlanDayWithMeals(date: string): Promise<MealPlanDay
     baseCarbs: day.base_carbs,
     baseFat: day.base_fat,
     notes: day.notes,
-    meals: meals.map(mapPlannedMeal),
+    daySuggestions: day.day_suggestions ?? '',
+    meals: meals.map((m, idx) => mapPlannedMeal(m, idx, meals.length)),
   };
 }
 
@@ -104,7 +118,8 @@ export async function getMealPlanRange(
       baseCarbs: day.base_carbs,
       baseFat: day.base_fat,
       notes: day.notes,
-      meals: meals.map(mapPlannedMeal),
+      daySuggestions: day.day_suggestions ?? '',
+      meals: meals.map((m, idx) => mapPlannedMeal(m, idx, meals.length)),
     });
   }
   return result;
@@ -122,8 +137,13 @@ export async function getPlannedMealById(
     [mealId]
   );
   if (!row) return null;
+  const countRow = await db.getFirstAsync<{ cnt: number }>(
+    'SELECT COUNT(*) AS cnt FROM planned_meals WHERE plan_day_id = ?;',
+    [row.plan_day_id]
+  );
+  const totalInDay = Math.max(1, countRow?.cnt ?? 1);
   return {
-    meal: mapPlannedMeal(row),
+    meal: mapPlannedMeal(row, row.slot_index, totalInDay),
     date: row.plan_date,
   };
 }
@@ -147,6 +167,7 @@ export async function saveMealPlanDay(
     baseCarbs: number;
     baseFat: number;
     notes: string;
+    daySuggestions?: string;
   },
   meals: GeneratedPlannedMeal[]
 ): Promise<MealPlanDayWithMeals> {
@@ -171,8 +192,9 @@ export async function saveMealPlanDay(
     }
 
     const insertDay = await txn.runAsync(
-      `INSERT INTO meal_plan_days (date, base_kcal, base_protein, base_carbs, base_fat, notes)
-       VALUES (?, ?, ?, ?, ?, ?);`,
+      `INSERT INTO meal_plan_days (
+        date, base_kcal, base_protein, base_carbs, base_fat, notes, day_suggestions
+      ) VALUES (?, ?, ?, ?, ?, ?, ?);`,
       [
         day.date,
         Math.round(day.baseKcal),
@@ -180,6 +202,7 @@ export async function saveMealPlanDay(
         Math.round(day.baseCarbs),
         Math.round(day.baseFat),
         day.notes,
+        (day.daySuggestions ?? '').trim(),
       ]
     );
     savedDayId = Number(insertDay.lastInsertRowId);
@@ -188,14 +211,18 @@ export async function saveMealPlanDay(
       const meal = meals[i];
       await txn.runAsync(
         `INSERT INTO planned_meals (
-          plan_day_id, slot_index, scheduled_time, name, kcal, protein, carbs, fat,
+          plan_day_id, slot_index, scheduled_time, meal_type, snack_tags_json,
+          name, kcal, protein, carbs, fat,
           prep_time_min, equipment_used_json, ingredients_json, instructions_json,
           is_consumed, consumed_log_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL);`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL);`,
         [
           savedDayId,
           meal.slotIndex ?? i,
           meal.scheduledTime,
+          normalizeMealType(meal.mealType) ??
+            inferMealTypeFromSlot(meal.slotIndex ?? i, meals.length, meal.scheduledTime),
+          JSON.stringify(meal.snackTags ?? []),
           meal.name,
           Math.round(meal.kcal),
           Math.round(meal.protein),
@@ -224,7 +251,9 @@ export async function updatePlannedMeal(
   const db = await getDatabase();
   await db.runAsync(
     `UPDATE planned_meals
-     SET name = ?,
+     SET meal_type = ?,
+         snack_tags_json = ?,
+         name = ?,
          kcal = ?,
          protein = ?,
          carbs = ?,
@@ -235,6 +264,9 @@ export async function updatePlannedMeal(
          instructions_json = ?
      WHERE id = ?;`,
     [
+      normalizeMealType(meal.mealType) ??
+        inferMealTypeFromSlot(meal.slotIndex, 1, meal.scheduledTime),
+      JSON.stringify(meal.snackTags ?? []),
       meal.name,
       Math.round(meal.kcal),
       Math.round(meal.protein),
@@ -270,7 +302,9 @@ export async function replaceUnconsumedPlannedMeals(
       const m = item.meal;
       await txn.runAsync(
         `UPDATE planned_meals
-         SET name = ?,
+         SET meal_type = ?,
+             snack_tags_json = ?,
+             name = ?,
              kcal = ?,
              protein = ?,
              carbs = ?,
@@ -281,6 +315,9 @@ export async function replaceUnconsumedPlannedMeals(
              instructions_json = ?
          WHERE id = ? AND is_consumed = 0;`,
         [
+          normalizeMealType(m.mealType) ??
+            inferMealTypeFromSlot(m.slotIndex, 1, m.scheduledTime),
+          JSON.stringify(m.snackTags ?? []),
           m.name,
           Math.round(m.kcal),
           Math.round(m.protein),
